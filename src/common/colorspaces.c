@@ -1932,7 +1932,7 @@ dt_colorspaces_t *dt_colorspaces_init()
      || (res->histogram_type == DT_COLORSPACE_FILE
          && (!res->histogram_filename[0]
              || !g_file_test(res->histogram_filename, G_FILE_TEST_IS_REGULAR))))
-    res->histogram_type = DT_COLORSPACE_SRGB;
+    res->histogram_type = DT_COLORSPACE_EXPORT;
 
   // temporary list of profiles to be added, we keep this separate to
   // be able to sort it before adding

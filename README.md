@@ -32,7 +32,7 @@ darktable 5.8 的底层硬实力其实很顶——全链路 32-bit 浮点线性�
 - **上层前景层**：BGRA8 预乘透明层承载裁剪框、蒙版、取色框和重放的 GTK 弹窗/Toast，鼠标事件与原有交互代码 100% 保留。
 - **多屏与热切换**：监听显示器移动、HDR 开关及 SDR 亮度滑块变化；在开启 Windows HDR 或 Win11 自动色彩管理（ACM）的显示器上自动启用原生 DirectComposition，在普通 SDR 显示器上自动回退 Cairo + WCS 校色。
 - **查看真 HDR 高光**：在 Windows 显示设置中开启 HDR，并在暗房将 **输出色彩档案（`colorout`）** 设为 `PQ Rec2020` / `HLG Rec2020`（默认 sRGB 会将输出钳位在 1.0 SDR 白）。
-- **示波器 HDR 亮度刻度线（`src/libs/scopes/hdr_grid.h`）**：当直方图配置文件（或软打样配置文件）设为 **PQ Rec2020 / PQ P3** 时，波形图、RGB 分量图与直方图自动切换为 ST.2084 nits 刻度（高亮标注 **`203 SDR`** 分界线，附带 `100 / 400 / 1000 / 1600 / 4000 / 10k` nits 刻度并淡琥珀色标识 HDR 高光区）；设为 **HLG** 时自动显示 **`75% SDR`** 分界线；设为普通 sRGB/线性配置时保持原版网格不变。
+- **示波器自动跟随输出色彩档案 + HDR 亮度刻度线（`src/common/colorspaces.c`、`src/libs/scopes/hdr_grid.h`）**：默认直方图配置文件改为 **导出配置文件（跟随 `colorout`）**，开启软打样时自动按软打样覆盖。当照片输出为 **PQ Rec2020 / PQ P3** 时，波形图、RGB 分量图与直方图自动切为 ST.2084 nits 刻度（高亮标注 **`203 SDR`** 分界线，附带 `100 / 400 / 1000 / 1600 / 4000 / 10k` nits 刻度并淡琥珀色标识 HDR 高光区）；设为 **HLG** 时自动显示 **`75% SDR`** 分界线；普通 SDR 照片保持原版网格不变。
 
 ### 3. Windows 编译与安装（MSYS2 UCRT64）
 在 MSYS2 **UCRT64** 环境中安装依赖（参见 `packaging/windows/README.md` 与 `.github/workflows/ci.yml`）后编译：
