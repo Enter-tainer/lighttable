@@ -802,6 +802,61 @@ _basics_add_items_from_module_widget(dt_lib_module_t *self, dt_iop_module_t *mod
   return item_pos;
 }
 
+static dt_iop_module_t *_basics_find_module(const char *op)
+{
+  for(GList *modules = g_list_last(darktable.develop->iop); modules; modules = g_list_previous(modules))
+  {
+    dt_iop_module_t *module = modules->data;
+    if(g_strcmp0(module->op, op) == 0
+       && !dt_iop_is_hidden(module)
+       && !(module->flags() & IOP_FLAGS_DEPRECATED)
+       && module->iop_order != INT_MAX)
+      return module;
+  }
+  return NULL;
+}
+
+static GtkWidget *_basics_find_widget_in_tree(dt_iop_module_t *module, GtkWidget *w, const char *target_id)
+{
+  if(!w) return NULL;
+
+  dt_action_t *ac = module->so->actions.target;
+  while(ac)
+  {
+    if(ac->type >= DT_ACTION_TYPE_WIDGET && ac->target == w)
+    {
+      gchar *action_id = _action_id(ac);
+      const gboolean match = (g_strcmp0(target_id, action_id) == 0);
+      g_free(action_id);
+      if(match) return ac->target;
+    }
+
+    if(ac->type == DT_ACTION_TYPE_SECTION)
+      ac = ac->target;
+    else if(!ac->next && ac->owner->type == DT_ACTION_TYPE_SECTION)
+      ac = ac->owner->next;
+    else
+      ac = ac->next;
+  }
+
+  if(GTK_IS_CONTAINER(w))
+  {
+    GList *ll = gtk_container_get_children(GTK_CONTAINER(w));
+    for(const GList *l = ll; l; l = g_list_next(l))
+    {
+      GtkWidget *found = _basics_find_widget_in_tree(module, l->data, target_id);
+      if(found)
+      {
+        g_list_free(ll);
+        return found;
+      }
+    }
+    g_list_free(ll);
+  }
+
+  return NULL;
+}
+
 static void _basics_show(dt_lib_module_t *self)
 {
   dt_lib_modulegroups_t *d = self->data;
@@ -826,33 +881,76 @@ static void _basics_show(dt_lib_module_t *self)
     gtk_widget_set_name(d->vbox_basic, "basics-box");
   dt_gui_add_class(d->vbox_basic,"dt_plugin_ui");
 
-  dt_lib_modulegroups_basic_item_position_t item_pos = FIRST_MODULE;
-  for(GList *modules = g_list_last(darktable.develop->iop); modules; modules = g_list_previous(modules))
+  if(dt_conf_get_bool("plugins/darkroom/modulegroups_basics_custom_order"))
   {
-    dt_iop_module_t *module = modules->data;
-
-    // we record if it's a new module or not to set css class and box structure
-    if(item_pos != FIRST_MODULE) item_pos = NEW_MODULE;
-
-    if(!dt_iop_is_hidden(module) && !(module->flags() & IOP_FLAGS_DEPRECATED) && module->iop_order != INT_MAX)
+    const dt_iop_module_t *last_module = NULL;
+    gboolean has_any = FALSE;
+    for(const GList *l = d->basics; l; l = g_list_next(l))
     {
-      // first, we add on-off buttons if any
-      for(const GList *l = d->basics; l; l = g_list_next(l))
+      dt_lib_modulegroups_basic_item_t *item = l->data;
+      if(item->module) continue;
+      dt_iop_module_t *module = _basics_find_module(item->module_op);
+      if(!module) continue;
+
+      const dt_lib_modulegroups_basic_item_position_t item_pos
+        = (module == last_module) ? NORMAL : (has_any ? NEW_MODULE : FIRST_MODULE);
+
+      if(item->widget_type == WIDGET_TYPE_ACTIVATE_BTN)
       {
-        dt_lib_modulegroups_basic_item_t *item = l->data;
-        if(!item->module && g_strcmp0(item->module_op, module->op) == 0)
+        item->module = module;
+        _basics_add_widget(self, item, NULL, item_pos);
+        last_module = module;
+        has_any = TRUE;
+      }
+      else
+      {
+        GtkWidget *w = _basics_find_widget_in_tree(module, module->widget, item->id);
+        if(w)
         {
-          if(item->widget_type == WIDGET_TYPE_ACTIVATE_BTN)
+          item->module = module;
+          _basics_add_widget(self, item, w, item_pos);
+          if(item->box)
           {
-            item->module = module;
-            _basics_add_widget(self, item, NULL, item_pos);
-            item_pos = NORMAL;
+            last_module = module;
+            has_any = TRUE;
           }
         }
       }
+    }
+  }
+  else
+  {
+    const gboolean rev = dt_conf_get_bool("darkroom/ui/reverse_module_order");
+    dt_lib_modulegroups_basic_item_position_t item_pos = FIRST_MODULE;
+    for(GList *modules = rev ? darktable.develop->iop : g_list_last(darktable.develop->iop);
+        modules;
+        modules = rev ? g_list_next(modules) : g_list_previous(modules))
+    {
+      dt_iop_module_t *module = modules->data;
 
-      // for the other items, we want them in same order as the module gui
-      _basics_add_items_from_module_widget(self, module, module->widget, item_pos);
+      // we record if it's a new module or not to set css class and box structure
+      if(item_pos != FIRST_MODULE) item_pos = NEW_MODULE;
+
+      if(!dt_iop_is_hidden(module) && !(module->flags() & IOP_FLAGS_DEPRECATED) && module->iop_order != INT_MAX)
+      {
+        // first, we add on-off buttons if any
+        for(const GList *l = d->basics; l; l = g_list_next(l))
+        {
+          dt_lib_modulegroups_basic_item_t *item = l->data;
+          if(!item->module && g_strcmp0(item->module_op, module->op) == 0)
+          {
+            if(item->widget_type == WIDGET_TYPE_ACTIVATE_BTN)
+            {
+              item->module = module;
+              _basics_add_widget(self, item, NULL, item_pos);
+              item_pos = NORMAL;
+            }
+          }
+        }
+
+        // for the other items, we want them in same order as the module gui
+        item_pos = _basics_add_items_from_module_widget(self, module, module->widget, item_pos);
+      }
     }
   }
 
@@ -2156,6 +2254,95 @@ static int _manage_editor_module_find_multi(gconstpointer a, gconstpointer b)
   return 1;
 }
 
+static void _manage_editor_basics_update_list(dt_lib_module_t *self);
+
+static void _manage_editor_basics_move(GtkWidget *widget, dt_lib_module_t *self, const int delta)
+{
+  dt_lib_modulegroups_t *d = self->data;
+  const char *id = (char *)g_object_get_data(G_OBJECT(widget), "widget_id");
+  for(GList *l = d->edit_basics; l; l = g_list_next(l))
+  {
+    dt_lib_modulegroups_basic_item_t *item = l->data;
+    if(g_strcmp0(item->id, id) == 0)
+    {
+      GList *neighbor = (delta < 0) ? l->prev : l->next;
+      if(neighbor)
+      {
+        gpointer tmp = l->data;
+        l->data = neighbor->data;
+        neighbor->data = tmp;
+        _manage_editor_basics_update_list(self);
+      }
+      break;
+    }
+  }
+}
+
+static void _manage_editor_basics_move_up(GtkWidget *widget, dt_lib_module_t *self)
+{
+  _manage_editor_basics_move(widget, self, -1);
+}
+
+static void _manage_editor_basics_move_down(GtkWidget *widget, dt_lib_module_t *self)
+{
+  _manage_editor_basics_move(widget, self, +1);
+}
+
+static void _manage_editor_basics_add_row(dt_lib_module_t *self,
+                                          dt_iop_module_t *module,
+                                          dt_lib_modulegroups_basic_item_t *item,
+                                          const gboolean show_move_btns,
+                                          const gboolean can_up,
+                                          const gboolean can_down)
+{
+  dt_lib_modulegroups_t *d = self->data;
+  GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_name(hb, "modulegroups-iop-header");
+  gchar *lbn = g_strdup_printf("%s\n    %s", module->name(), item->widget_name);
+  GtkWidget *lb = gtk_label_new(lbn);
+  gtk_label_set_ellipsize(GTK_LABEL(lb), PANGO_ELLIPSIZE_END);
+  gtk_label_set_xalign(GTK_LABEL(lb), 0.0);
+  g_free(lbn);
+  gtk_widget_set_name(lb, "iop-panel-label");
+  gtk_box_pack_start(GTK_BOX(hb), lb, FALSE, TRUE, 0);
+  if(!d->edit_ro)
+  {
+    GtkWidget *btn = dtgtk_button_new_full(dtgtk_cairo_paint_remove, 0, NULL,
+      &(dtgtk_button_config_t){
+        .tooltip = _("remove this widget"),
+        .clicked_cb = G_CALLBACK(_manage_editor_basics_remove),
+        .clicked_data = self,
+      });
+
+    g_object_set_data(G_OBJECT(btn), "widget_id", item->id);
+    gtk_box_pack_end(GTK_BOX(hb), btn, FALSE, TRUE, 0);
+
+    if(show_move_btns)
+    {
+      GtkWidget *dn = dtgtk_button_new_full(dtgtk_cairo_paint_line_arrow, CPF_DIRECTION_UP, NULL,
+        &(dtgtk_button_config_t){
+          .tooltip = _("move this widget down"),
+          .clicked_cb = G_CALLBACK(_manage_editor_basics_move_down),
+          .clicked_data = self,
+        });
+      gtk_widget_set_sensitive(dn, can_down);
+      g_object_set_data(G_OBJECT(dn), "widget_id", item->id);
+      gtk_box_pack_end(GTK_BOX(hb), dn, FALSE, FALSE, 0);
+
+      GtkWidget *up = dtgtk_button_new_full(dtgtk_cairo_paint_line_arrow, CPF_DIRECTION_DOWN, NULL,
+        &(dtgtk_button_config_t){
+          .tooltip = _("move this widget up"),
+          .clicked_cb = G_CALLBACK(_manage_editor_basics_move_up),
+          .clicked_data = self,
+        });
+      gtk_widget_set_sensitive(up, can_up);
+      g_object_set_data(G_OBJECT(up), "widget_id", item->id);
+      gtk_box_pack_end(GTK_BOX(hb), up, FALSE, FALSE, 0);
+    }
+  }
+  gtk_box_pack_start(GTK_BOX(d->edit_basics_box), hb, FALSE, TRUE, 0);
+}
+
 static void _manage_editor_basics_update_list(dt_lib_module_t *self)
 {
   dt_lib_modulegroups_t *d = self->data;
@@ -2163,45 +2350,39 @@ static void _manage_editor_basics_update_list(dt_lib_module_t *self)
   // first, we remove all existing modules
   dt_gui_container_destroy_children(GTK_CONTAINER(d->edit_basics_box));
 
-  // and we add the ones from the list
-  for(const GList *modules = g_list_last(darktable.develop->iop);
-      modules;
-      modules = g_list_previous(modules))
+  if(dt_conf_get_bool("plugins/darkroom/modulegroups_basics_custom_order"))
   {
-    dt_iop_module_t *module = modules->data;
     for(const GList *l = d->edit_basics; l; l = g_list_next(l))
     {
       dt_lib_modulegroups_basic_item_t *item = l->data;
-
-      if(g_strcmp0(module->op, item->module_op) == 0 && !dt_iop_is_hidden(module))
+      dt_iop_module_t *module = _basics_find_module(item->module_op);
+      if(module)
       {
-        // we want to avoid showing multiple instances of the same module
-        if(module->multi_priority <= 0
-           || g_list_find_custom(darktable.develop->iop, module,
-                                 _manage_editor_module_find_multi) == NULL)
-        {
-          GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-          gtk_widget_set_name(hb, "modulegroups-iop-header");
-          gchar *lbn = g_strdup_printf("%s\n    %s", module->name(), item->widget_name);
-          GtkWidget *lb = gtk_label_new(lbn);
-          gtk_label_set_ellipsize(GTK_LABEL(lb), PANGO_ELLIPSIZE_END);
-          gtk_label_set_xalign(GTK_LABEL(lb), 0.0);
-          g_free(lbn);
-          gtk_widget_set_name(lb, "iop-panel-label");
-          gtk_box_pack_start(GTK_BOX(hb), lb, FALSE, TRUE, 0);
-          if(!d->edit_ro)
-          {
-            GtkWidget *btn = dtgtk_button_new_full(dtgtk_cairo_paint_remove, 0, NULL,
-              &(dtgtk_button_config_t){
-                .tooltip = _("remove this widget"),
-                .clicked_cb = G_CALLBACK(_manage_editor_basics_remove),
-                .clicked_data = self,
-              });
+        _manage_editor_basics_add_row(self, module, item, TRUE, l->prev != NULL, l->next != NULL);
+      }
+    }
+  }
+  else
+  {
+    const gboolean rev = dt_conf_get_bool("darkroom/ui/reverse_module_order");
+    for(const GList *modules = rev ? darktable.develop->iop : g_list_last(darktable.develop->iop);
+        modules;
+        modules = rev ? g_list_next(modules) : g_list_previous(modules))
+    {
+      dt_iop_module_t *module = modules->data;
+      for(const GList *l = d->edit_basics; l; l = g_list_next(l))
+      {
+        dt_lib_modulegroups_basic_item_t *item = l->data;
 
-            g_object_set_data(G_OBJECT(btn), "widget_id", item->id);
-            gtk_box_pack_end(GTK_BOX(hb), btn, FALSE, TRUE, 0);
+        if(g_strcmp0(module->op, item->module_op) == 0 && !dt_iop_is_hidden(module))
+        {
+          // we want to avoid showing multiple instances of the same module
+          if(module->multi_priority <= 0
+             || g_list_find_custom(darktable.develop->iop, module,
+                                   _manage_editor_module_find_multi) == NULL)
+          {
+            _manage_editor_basics_add_row(self, module, item, FALSE, FALSE, FALSE);
           }
-          gtk_box_pack_start(GTK_BOX(d->edit_basics_box), hb, FALSE, TRUE, 0);
         }
       }
     }
@@ -2292,9 +2473,10 @@ static void _manage_editor_module_update_list(dt_lib_module_t *self,
   dt_gui_container_destroy_children(GTK_CONTAINER(gr->iop_box));
 
   // and we add the ones from the list
-  for(GList *modules2 = g_list_last(darktable.develop->iop);
+  const gboolean rev = dt_conf_get_bool("darkroom/ui/reverse_module_order");
+  for(GList *modules2 = rev ? darktable.develop->iop : g_list_last(darktable.develop->iop);
       modules2;
-      modules2 = g_list_previous(modules2))
+      modules2 = rev ? g_list_next(modules2) : g_list_previous(modules2))
   {
     dt_iop_module_t *module = modules2->data;
     if((!(module->flags() & IOP_FLAGS_DEPRECATED)
@@ -3094,6 +3276,18 @@ static void _manage_direct_active_popup(GtkGestureSingle *gesture,
   gtk_popover_popup(GTK_POPOVER(_active_popover_menu));
 }
 
+static void _preferences_changed_callback(gpointer instance,
+                                          dt_lib_module_t *self)
+{
+  (void)instance;
+  dt_lib_modulegroups_t *d = self->data;
+  if(d->vbox_basic && gtk_widget_get_visible(d->vbox_basic))
+  {
+    _basics_hide(self);
+    _lib_modulegroups_update_iop_visibility(self);
+  }
+}
+
 static void _dt_dev_image_changed_callback(gpointer instance,
                                            dt_lib_module_t *self)
 {
@@ -3383,6 +3577,7 @@ void gui_init(dt_lib_module_t *self)
   // check for autoapplypresets on image change
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_IMAGE_CHANGED, _dt_dev_image_changed_callback);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_INITIALIZE, _dt_dev_image_changed_callback);
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_PREFERENCES_CHANGE, _preferences_changed_callback);
 }
 
 void gui_cleanup(dt_lib_module_t *self)

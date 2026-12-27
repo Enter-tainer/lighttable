@@ -795,35 +795,22 @@ dt_iop_module_t *dt_iop_gui_get_next_visible_module(const dt_iop_module_t *modul
   return next;
 }
 
-static void _gui_movedown_callback(GSimpleAction *action,
-                                   GVariant *parameter,
-                                   gpointer user_data)
+static void _gui_move_earlier_in_pipe(dt_iop_module_t *module)
 {
-  dt_iop_module_t *module = (dt_iop_module_t *)user_data;
-  dt_ioppr_check_iop_order(module->dev, 0, "dt_iop_gui_movedown_callback begin");
+  dt_ioppr_check_iop_order(module->dev, 0, "_gui_move_earlier_in_pipe begin");
 
-  // we need to place this module right before the previous
+  // place this module right before the previous visible one in the pipe
   dt_iop_module_t *prev = dt_iop_gui_get_previous_visible_module(module);
   if(!prev) return;
 
   const int moved = dt_ioppr_move_iop_before(module->dev, module, prev);
   if(!moved) return;
 
-  // we move the headers
-  GValue gv = { 0, { { 0 } } };
-  g_value_init(&gv, G_TYPE_INT);
-  gtk_container_child_get_property(
-      GTK_CONTAINER(dt_ui_get_container(darktable.gui->ui,
-                                        DT_UI_CONTAINER_PANEL_RIGHT_CENTER)),
-      prev->expander,
-      "position", &gv);
-  gtk_box_reorder_child(dt_ui_get_container(darktable.gui->ui,
-                                            DT_UI_CONTAINER_PANEL_RIGHT_CENTER),
-                        module->expander, g_value_get_int(&gv));
+  dt_dev_reorder_gui_module_list(module->dev);
 
   dt_dev_add_history_item(prev->dev, module, TRUE);
 
-  dt_ioppr_check_iop_order(module->dev, 0, "dt_iop_gui_movedown_callback end");
+  dt_ioppr_check_iop_order(module->dev, 0, "_gui_move_earlier_in_pipe end");
 
   // rebuild the accelerators
   dt_iop_connect_accels_multi(module->so);
@@ -833,36 +820,22 @@ static void _gui_movedown_callback(GSimpleAction *action,
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MODULE_MOVED);
 }
 
-static void _gui_moveup_callback(GSimpleAction *action,
-                                 GVariant *parameter,
-                                 gpointer user_data)
+static void _gui_move_later_in_pipe(dt_iop_module_t *module)
 {
-  dt_iop_module_t *module = (dt_iop_module_t *)user_data;
-  dt_ioppr_check_iop_order(module->dev, 0, "dt_iop_gui_moveup_callback begin");
+  dt_ioppr_check_iop_order(module->dev, 0, "_gui_move_later_in_pipe begin");
 
-  // we need to place this module right after the next one
+  // place this module right after the next visible one in the pipe
   dt_iop_module_t *next = dt_iop_gui_get_next_visible_module(module);
   if(!next) return;
 
   const int moved = dt_ioppr_move_iop_after(module->dev, module, next);
   if(!moved) return;
 
-  // we move the headers
-  GValue gv = { 0, { { 0 } } };
-  g_value_init(&gv, G_TYPE_INT);
-  gtk_container_child_get_property(
-      GTK_CONTAINER(dt_ui_get_container(darktable.gui->ui,
-                                        DT_UI_CONTAINER_PANEL_RIGHT_CENTER)),
-      next->expander,
-      "position", &gv);
-
-  gtk_box_reorder_child(dt_ui_get_container(darktable.gui->ui,
-                                            DT_UI_CONTAINER_PANEL_RIGHT_CENTER),
-                        module->expander, g_value_get_int(&gv));
+  dt_dev_reorder_gui_module_list(module->dev);
 
   dt_dev_add_history_item(next->dev, module, TRUE);
 
-  dt_ioppr_check_iop_order(module->dev, 0, "dt_iop_gui_moveup_callback end");
+  dt_ioppr_check_iop_order(module->dev, 0, "_gui_move_later_in_pipe end");
 
   // rebuild the accelerators
   dt_iop_connect_accels_multi(module->so);
@@ -870,6 +843,28 @@ static void _gui_moveup_callback(GSimpleAction *action,
   dt_dev_pixelpipe_rebuild(next->dev);
 
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MODULE_MOVED);
+}
+
+static void _gui_movedown_callback(GSimpleAction *action,
+                                   GVariant *parameter,
+                                   gpointer user_data)
+{
+  dt_iop_module_t *module = (dt_iop_module_t *)user_data;
+  if(dt_conf_get_bool("darkroom/ui/reverse_module_order"))
+    _gui_move_later_in_pipe(module);
+  else
+    _gui_move_earlier_in_pipe(module);
+}
+
+static void _gui_moveup_callback(GSimpleAction *action,
+                                 GVariant *parameter,
+                                 gpointer user_data)
+{
+  dt_iop_module_t *module = (dt_iop_module_t *)user_data;
+  if(dt_conf_get_bool("darkroom/ui/reverse_module_order"))
+    _gui_move_earlier_in_pipe(module);
+  else
+    _gui_move_later_in_pipe(module);
 }
 
 dt_iop_module_t *dt_iop_gui_duplicate(dt_iop_module_t *base,
@@ -910,16 +905,23 @@ dt_iop_module_t *dt_iop_gui_duplicate(dt_iop_module_t *base,
 
     /* add module to right panel */
     dt_iop_gui_set_expander(module);
-    GValue gv = { 0, { { 0 } } };
-    g_value_init(&gv, G_TYPE_INT);
-    gtk_container_child_get_property(
-        GTK_CONTAINER(dt_ui_get_container(darktable.gui->ui,
-                                          DT_UI_CONTAINER_PANEL_RIGHT_CENTER)),
-        base->expander, "position", &gv);
-    gtk_box_reorder_child(dt_ui_get_container(darktable.gui->ui,
-                                              DT_UI_CONTAINER_PANEL_RIGHT_CENTER),
-                          module->expander,
-                          g_value_get_int(&gv) + pos_base - pos_module + 1);
+    if(dt_conf_get_bool("darkroom/ui/reverse_module_order"))
+    {
+      dt_dev_reorder_gui_module_list(base->dev);
+    }
+    else
+    {
+      GValue gv = { 0, { { 0 } } };
+      g_value_init(&gv, G_TYPE_INT);
+      gtk_container_child_get_property(
+          GTK_CONTAINER(dt_ui_get_container(darktable.gui->ui,
+                                            DT_UI_CONTAINER_PANEL_RIGHT_CENTER)),
+          base->expander, "position", &gv);
+      gtk_box_reorder_child(dt_ui_get_container(darktable.gui->ui,
+                                                DT_UI_CONTAINER_PANEL_RIGHT_CENTER),
+                            module->expander,
+                            g_value_get_int(&gv) + pos_base - pos_module + 1);
+    }
     dt_iop_gui_set_expanded(module, TRUE, FALSE);
 
     dt_iop_reload_defaults(module); // some modules like profiled
@@ -1137,14 +1139,18 @@ static void _get_multi_show(dt_iop_module_t *module,
 
   multi_show->new = !(module->flags() & IOP_FLAGS_ONE_INSTANCE);
   multi_show->close = (nb_instances > 1);
-  if(mod_next)
-    multi_show->up = move_next;
+  const gboolean can_later = mod_next ? move_next : FALSE;
+  const gboolean can_earlier = mod_prev ? move_prev : FALSE;
+  if(dt_conf_get_bool("darkroom/ui/reverse_module_order"))
+  {
+    multi_show->up = can_earlier;
+    multi_show->down = can_later;
+  }
   else
-    multi_show->up = 0;
-  if(mod_prev)
-    multi_show->down = move_prev;
-  else
-    multi_show->down = 0;
+  {
+    multi_show->up = can_later;
+    multi_show->down = can_earlier;
+  }
 }
 
 static void _gui_multiinstance_callback(GtkButton *button,
@@ -3743,13 +3749,16 @@ static gboolean _on_drag_motion(GtkWidget *widget,
   if(!src || dest == src) return TRUE;
 
   const gboolean above = y < gtk_widget_get_allocated_height(dest->header);
+  const gboolean rev = dt_conf_get_bool("darkroom/ui/reverse_module_order");
+  const gboolean after_in_pipe = rev ? !above : above;
 
-  if(above ^ (dest->iop_order > src->iop_order))
+  if(after_in_pipe ^ (dest->iop_order > src->iop_order))
   {
     GList *dest_list = g_list_find(darktable.develop->iop, dest);
     do
     {
-      dest_list = above ? dest_list->next : dest_list->prev;
+      dest_list = after_in_pipe ? dest_list->next : dest_list->prev;
+      if(!dest_list) return TRUE;
       dest = dest_list->data;
     } while(!dest->expander || !gtk_widget_get_visible(dest->expander));
   }

@@ -1654,9 +1654,10 @@ static gboolean _dev_load_requested_image(gpointer user_data)
   dt_dev_read_history(dev);
 
   // we have to init all module instances other than "base" instance
-  for(const GList *modules = g_list_last(dev->iop);
+  const gboolean rev = dt_conf_get_bool("darkroom/ui/reverse_module_order");
+  for(const GList *modules = rev ? dev->iop : g_list_last(dev->iop);
       modules;
-      modules = g_list_previous(modules))
+      modules = rev ? g_list_next(modules) : g_list_previous(modules))
   {
     dt_iop_module_t *module = modules->data;
     if(module->multi_priority > 0)
@@ -2544,6 +2545,7 @@ static void _preference_changed(gpointer instance,
   dt_get_sysresource_level();
   dt_opencl_update_settings();
   dt_configure_ppd_dpi(darktable.gui);
+  dt_dev_reorder_gui_module_list(dev);
 
   for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))
   {
@@ -2928,6 +2930,8 @@ static void _cycle_modules(const gboolean down)
       modules = g_list_prepend(modules, m);
     }
   }
+  if(dt_conf_get_bool("darkroom/ui/reverse_module_order"))
+    modules = g_list_reverse(modules);
 
   GList *current_item = g_list_find(modules, dt_dev_gui_module());
   GList *next_item = NULL;
@@ -3091,6 +3095,8 @@ static void _cycle_instances(const gboolean down)
       instances = g_list_prepend(instances, m);
     }
   }
+  if(dt_conf_get_bool("darkroom/ui/reverse_module_order"))
+    instances = g_list_reverse(instances);
 
   if(!instances || !instances->next)
   {
@@ -3996,9 +4002,10 @@ void enter(dt_view_t *self)
   GtkScrolledWindow *sw = GTK_SCROLLED_WINDOW(gtk_widget_get_ancestor(box, GTK_TYPE_SCROLLED_WINDOW));
   if(sw) gtk_scrolled_window_set_propagate_natural_width(sw, FALSE);
 
-  for(const GList *modules = g_list_last(dev->iop);
+  const gboolean rev = dt_conf_get_bool("darkroom/ui/reverse_module_order");
+  for(const GList *modules = rev ? dev->iop : g_list_last(dev->iop);
       modules;
-      modules = g_list_previous(modules))
+      modules = rev ? g_list_next(modules) : g_list_previous(modules))
   {
     dt_iop_module_t *module = modules->data;
 

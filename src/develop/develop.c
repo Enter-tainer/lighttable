@@ -4404,10 +4404,11 @@ dt_hash_t dt_dev_hash_distort_plus(dt_develop_t *dev,
 // set the module list order
 void dt_dev_reorder_gui_module_list(dt_develop_t *dev)
 {
+  const gboolean rev = dt_conf_get_bool("darkroom/ui/reverse_module_order");
   int pos_module = 0;
-  for(const GList *modules = g_list_last(dev->iop);
+  for(const GList *modules = rev ? dev->iop : g_list_last(dev->iop);
       modules;
-      modules = g_list_previous(modules))
+      modules = rev ? g_list_next(modules) : g_list_previous(modules))
   {
     dt_iop_module_t *module = modules->data;
 
