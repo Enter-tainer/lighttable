@@ -22,6 +22,9 @@ darktable 5.8 的底层硬实力其实很顶——全链路 32-bit 浮点线性�
 在 **首选项 → 暗房 → 模块** 新增两个开关（默认全部开启 `true`，支持热切换无需重启）：
 - **`darkroom/ui/reverse_module_order`**：右侧处理模块按管线顺序**从上到下**显示（曝光、基础调整在上，色调映射、输出在下，符合正常人类阅读和 Lightroom 习惯）。同步适配了 `Ctrl+Shift+拖动` 改管线顺序、多实例菜单的「上移/下移」、复制实例位置、快捷键模块循环与布局管理器列表（`src/develop/develop.c`、`src/develop/imageop.c`、`src/views/darkroom.c`、`data/darktableconfig.xml.in`）。
 - **`plugins/darkroom/modulegroups_basics_custom_order`**：快速访问面板严格按预设里的自定义顺序排列，彻底摆脱管线倒序绑架；同时在「管理模块布局」弹窗的快速访问面板列表中新增了 **上移 / 下移按钮**，想把哪个滑块放最顶上就放最顶上（`src/libs/modulegroups.c`）。
+- **内置默认布局 `workflow: lighttable`**（默认启用 `AgX` 工作流，移除旧版 `workflow: display-referred` legacy 布局）：
+  - 快速访问面板直接按 Lightroom 基本面板从上到下排布：**曝光 → 阴影/高光（色调均衡器）→ 白色/黑色/对比度（AgX）→ 清晰度/纹理（对比度与纹理）→ 自然饱和度/饱和度/全局亮度（RGB 色彩平衡）**；
+  - 顶部 5 个分组标签为 **基础（常用 13 个高频模块，已加入 `spektrafilm` 且默认不开启） / 色调 / 颜色 / 修正 / 效果**，剔除传统显示参考 legacy 模块，保留全部现代场景参考模块。
 
 ### 2. Windows 原生 HDR / 广色域预览（DirectComposition + scRGB）
 新增独立传输后端 [`src/gui/presenter_win32.cpp`](src/gui/presenter_win32.cpp)，直接对接 darktable 5.8 的 `presenter_layers.c`，无需等待 GTK4：

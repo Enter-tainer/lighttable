@@ -47,8 +47,8 @@
 DT_MODULE(1)
 
 // the T_ macros are for the translation engine to take them into account
-#define FALLBACK_PRESET_NAME     "workflow: scene-referred"
-#define T_FALLBACK_PRESET_NAME _("workflow: scene-referred")
+#define FALLBACK_PRESET_NAME     "workflow: lighttable"
+#define T_FALLBACK_PRESET_NAME _("workflow: lighttable")
 
 #define DEPRECATED_PRESET_NAME     "modules: deprecated"
 #define T_DEPRECATED_PRESET_NAME _("modules: deprecated")
@@ -1961,57 +1961,102 @@ void init_presets(dt_lib_module_t *self)
   dt_lib_presets_add(_("workflow: beginner"),
                      self->plugin_name, self->version(), tx, strlen(tx), TRUE, 0);
 
-  // display referred
-  SQA(FALSE);
+  // lighttable default: Lightroom-ordered QAP + Favorites (with spektrafilm) + modern scene-referred categories (no legacy modules)
+  g_free(tx);
+  tx = g_strdup("1|0ꬹ1||");
+  AM("exposure/exposure");
+  AM("toneequal/graph");
+  AM("agx/exposure range/auto tune levels");
+  AM("agx/exposure range/white relative exposure");
+  AM("agx/exposure range/black relative exposure");
+  AM("agx/curve/contrast");
+  AM("contrastntexture/coarse details");
+  AM("contrastntexture/fine details");
+  AM("colorbalancergb/global vibrance");
+  AM("colorbalancergb/global saturation");
+  AM("colorbalancergb/global brilliance");
 
   SMG(C_("modulegroup", "base"), "basic");
-  AM("basecurve");
+  AM("exposure");
   AM("toneequal");
+  AM("agx");
+  AM("spektrafilm");
+  AM("channelmixerrgb");
+  AM("colorbalancergb");
+  AM("colorequal");
+  AM("contrastntexture");
   AM("crop");
   AM("ashift");
-  AM("flip");
+  AM("lens");
+  AM("denoiseprofile");
+  AM("retouch");
+
+  SMG(C_("modulegroup", "tone"), "tone");
   AM("exposure");
-  AM("temperature");
+  AM("toneequal");
+  AM("agx");
+  AM("sigmoid");
+  AM("filmicrgb");
+  AM("spektrafilm");
+  AM("contrastntexture");
+  AM("highlights");
   AM("rgbcurve");
   AM("rgblevels");
-  AM("bilat");
-  AM("shadhi");
-  AM("highlights");
+  AM("negadoctor");
 
   SMG(C_("modulegroup", "color"), "color");
   AM("channelmixerrgb");
   AM("colorbalancergb");
-  AM("colorcorrection");
-  AM("colorzones");
+  AM("colorequal");
+  AM("colorharmonizer");
+  AM("primaries");
+  AM("satcurvergb");
   AM("monochrome");
-  AM("velvia");
+  AM("lut3d");
+  AM("colorchecker");
+  AM("colorreconstruct");
+  AM("colorin");
+  AM("colorout");
 
   SMG(C_("modulegroup", "correct"), "correct");
+  AM("crop");
+  AM("ashift");
+  AM("flip");
+  AM("lens");
   AM("cacorrect");
   AM("cacorrectrgb");
   AM("denoiseprofile");
   AM("hazeremoval");
-  AM("hotpixels");
-  AM("lens");
   AM("retouch");
   AM("liquify");
+  AM("hotpixels");
+  AM("atrous");
+  AM("dither");
   AM("rasterfile");
-  AM("sharpen");
-  AM("nlmeans");
+  AM("rotatepixels");
+  AM("scalepixels");
 
   SMG(C_("modulegroup", "effect"), "effect");
+  AM("diffuse");
+  AM("vignette");
+  AM("grain");
+  AM("graduatednd");
   AM("borders");
   AM("enlargecanvas");
-  AM("colorize");
-  AM("graduatednd");
-  AM("grain");
-  AM("overlay");
-  AM("splittoning");
-  AM("vignette");
   AM("watermark");
+  AM("blurs");
+  AM("bloom");
+  AM("soften");
+  AM("splittoning");
+  AM("colorize");
+  AM("colormapping");
+  AM("highpass");
+  AM("lowpass");
+  AM("lowlight");
+  AM("overlay");
   AM("censorize");
 
-  dt_lib_presets_add(_("workflow: display-referred"),
+  dt_lib_presets_add(_("workflow: lighttable"),
                      self->plugin_name, self->version(), tx, strlen(tx), TRUE, 0);
 
   // scene referred
