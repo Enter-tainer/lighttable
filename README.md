@@ -36,7 +36,7 @@ darktable 5.8 的底层硬实力其实很顶——全链路 32-bit 浮点线性�
 ### 3. Windows 编译与安装（MSYS2 UCRT64）
 在 MSYS2 **UCRT64** 环境中安装依赖（参见 `packaging/windows/README.md` 与 `.github/workflows/ci.yml`）后编译：
 ```bash
-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DDONT_USE_INTERNAL_LIBRAW=ON -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=./install -S . -B build
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_AI=ON -DDONT_USE_INTERNAL_LIBRAW=ON -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=./install -S . -B build
 cmake --build build && cmake --install build
 ```
 仓库根目录附带了 [`install_to_system.ps1`](install_to_system.ps1)，以管理员权限运行可将 `./install` 安装到 `C:\Program Files\lighttable` 并创建开始菜单快捷方式（同时保留 `%LOCALAPPDATA%\darktable` 用户图库与预设）。
