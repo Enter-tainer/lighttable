@@ -25,6 +25,7 @@
 #include "gui/accelerators.h"
 #include "gui/draw.h"
 #include "scopes.h"
+#include "scopes/hdr_grid.h"
 
 #define BLACK_POINT_REGION (2.0/9.0)
 
@@ -170,6 +171,9 @@ static void _wave_draw_grid(const dt_scopes_mode_t *const self,
                             const int height)
 {
   const dt_scopes_wave_t *const d = self->data;
+  if(dt_scopes_draw_hdr_waveform_grid(self, cr, width, height,
+                                      d->orient == DT_WAVE_ORIENT_HORI))
+    return;
   dt_draw_waveform_lines(cr, 0, 0, width, height,
                          d->orient == DT_WAVE_ORIENT_HORI);
 }

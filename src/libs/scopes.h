@@ -139,6 +139,7 @@ typedef struct dt_scopes_t
   // FIXME: should this be a GList which is appended with scopes on module init?
   dt_scopes_mode_t modes[DT_SCOPES_MODE_N];     // all available modes
   int update_counter;                           // most recent pixelpipe vs mode data
+  dt_colorspaces_color_profile_type_t profile_type; // active scope profile for HDR grid
   dt_scopes_highlight_t highlight;              // depends on mouse position
   scopes_channels_t channels;                   // display state chosen by RGB buttons
   gboolean dragging;                            // to block motion handling during drag

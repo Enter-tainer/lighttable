@@ -186,6 +186,7 @@ static void _scope_process
   dt_pthread_mutex_lock(&s->lock);
 
   s->update_counter++;
+  s->profile_type = (profile_info_out->type ? profile_info_out : fallback)->type;
   // if using a non-rgb profile_info_out as in cmyk softproofing we pass
   // DT_COLORSPACE_LIN_REC2020 for calculating the vertex_rgb data.
   dt_scopes_call(s->cur_mode, process, img_display, &roi,

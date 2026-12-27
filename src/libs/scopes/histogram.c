@@ -20,6 +20,7 @@
 #include "gui/accelerators.h"
 #include "gui/draw.h"
 #include "scopes.h"
+#include "scopes/hdr_grid.h"
 
 #define HISTOGRAM_BINS 256
 #define BLACK_POINT_REGION 0.2f
@@ -88,6 +89,8 @@ static void _hist_draw_grid(const dt_scopes_mode_t *const self,
                             const int width,
                             const int height)
 {
+  if(dt_scopes_draw_hdr_histogram_grid(self, cr, width, height))
+    return;
   // FIXME: now that vectorscope grid represents log scale, should
   // histogram grid do the same?
   dt_draw_grid(cr, 4, 0, 0, width, height);
