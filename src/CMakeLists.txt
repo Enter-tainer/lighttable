@@ -432,6 +432,14 @@ if(APPLE AND GDK_QUARTZ_FOUND)
   endif()
 endif()
 
+# the Windows transport: DirectComposition scRGB HDR layers above GTK's surface
+if(WIN32)
+  list(APPEND SOURCES "gui/presenter_win32.cpp")
+  list(APPEND LIBS d3d11 dxgi dcomp)
+  set_property(SOURCE gui/presenter_layers.c gui/presenter_win32.cpp
+               APPEND PROPERTY COMPILE_DEFINITIONS HAVE_WIN32_PRESENTER)
+endif()
+
 # Check for libxml2 / broken cmake module can't be included in the foreach() below
 find_package(LibXml2 2.6 REQUIRED)
 include_directories(SYSTEM ${LIBXML2_INCLUDE_DIR})

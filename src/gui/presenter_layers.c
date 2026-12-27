@@ -1491,6 +1491,8 @@ dt_presenter_platform_t *dt_presenter_platform_new(dt_presenter_window_t *window
   return dt_presenter_wayland_new(window->toplevel, window, reason);
 #elif defined HAVE_QUARTZ_PRESENTER
   return dt_presenter_quartz_new(window->toplevel, window, reason);
+#elif defined HAVE_WIN32_PRESENTER
+  return dt_presenter_win32_new(window->toplevel, window, reason);
 #else
   *reason = NULL;
   return NULL;
