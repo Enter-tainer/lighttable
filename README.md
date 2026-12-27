@@ -1,3 +1,47 @@
+# lighttable（把 Darktable 这个老登软件改成人话版）
+
+> 基于 `darktable 5.8.0` 的独立魔改分支。既然开源社区的规矩是“谁写代码谁有话语权”，那我们懒得和老登开发者在 GitHub / 论坛里扯皮，直接自己动手改了。
+
+## 为什么要做这个分支？（先狠狠喷两句）
+
+darktable 5.8 的底层硬实力其实很顶——全链路 32-bit 浮点线性管线、AgX 色调映射、参数蒙版、全免费无订阅，放在开源 RAW 软件里几乎没有对手。**但它同时也是教科书级别的“程序员本位老登软件”**：
+
+1. **反人类倒序模块列表，吵了十年死活不加开关**：因为开发者迷恋“图层栈（底片在下、成品在上）”的工程隐喻，右侧模块列表硬要从下往上倒着排，把最常用的曝光、白平衡一脚踹到滚动条最底下。技术上明明是几十行代码就能解耦的 UI 显示选项，社区求了快十年，老登们一句“这是为了让你理解像素管线，你不习惯是你自己的问题”直接拒不妥协。
+2. **快速访问面板假自由**：号称让你定制高频滑块，结果里面的顺序依然死绑管线，不能上下调序；社区提了 Feature Request（`darktable-org/darktable#18550`），维护者连看都懒得看，直接放烂到被机器人 stale 自动关闭。
+3. **Windows 端 HDR 预览画大饼**：都什么年代了，darktable 5.8 自己明明已经写好了跨平台的分层 HDR 呈现器（`presenter_layers.c`），Wayland 和 macOS Metal 都接上了，偏偏 Windows 端放着现成的 DirectComposition + scRGB 不用，天天在 issue 里念经“等哪天全量迁移到 GTK4 再说”。
+
+与其在 issue 区和老登互相折磨，不如直接拉出来自己写——顺便反讽一下原版名字，就叫 **`lighttable`**。
+
+---
+
+## 本分支改了什么（基于 darktable 5.8.0）
+
+改动严格收口在极少数文件里，不破坏上游像素管线和文件格式，后续可以直接 `git rebase` 跟进上游新版本（不会像 Ansel 那样彻底分叉吃不到 AgX 更新）：
+
+### 1. 暗房模块从上到下显示 + 快速访问面板自由排序
+在 **首选项 → 暗房 → 模块** 新增两个开关（默认全部开启 `true`，支持热切换无需重启）：
+- **`darkroom/ui/reverse_module_order`**：右侧处理模块按管线顺序**从上到下**显示（曝光、基础调整在上，色调映射、输出在下，符合正常人类阅读和 Lightroom 习惯）。同步适配了 `Ctrl+Shift+拖动` 改管线顺序、多实例菜单的「上移/下移」、复制实例位置、快捷键模块循环与布局管理器列表（`src/develop/develop.c`、`src/develop/imageop.c`、`src/views/darkroom.c`、`data/darktableconfig.xml.in`）。
+- **`plugins/darkroom/modulegroups_basics_custom_order`**：快速访问面板严格按预设里的自定义顺序排列，彻底摆脱管线倒序绑架；同时在「管理模块布局」弹窗的快速访问面板列表中新增了 **上移 / 下移按钮**，想把哪个滑块放最顶上就放最顶上（`src/libs/modulegroups.c`）。
+
+### 2. Windows 原生 HDR / 广色域预览（DirectComposition + scRGB）
+新增独立传输后端 [`src/gui/presenter_win32.cpp`](src/gui/presenter_win32.cpp)，直接对接 darktable 5.8 的 `presenter_layers.c`，无需等待 GTK4：
+- **底层图像层**：使用 D3D11 + DXGI `DXGI_FORMAT_R16G16B16A16_FLOAT` SwapChain，标记 Windows 原生 scRGB（`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`），以带符号半精度浮点保留完整 BT.2020 广色域和超白 HDR 高光；读取系统 `DISPLAYCONFIG_SDR_WHITE_LEVEL` 按 `sdr_white_nits / 80.0` 缩放，使 SDR 白点与 GTK3 面板精准 1:1 对齐。
+- **上层前景层**：BGRA8 预乘透明层承载裁剪框、蒙版、取色框和重放的 GTK 弹窗/Toast，鼠标事件与原有交互代码 100% 保留。
+- **多屏与热切换**：监听显示器移动、HDR 开关及 SDR 亮度滑块变化；在开启 Windows HDR 或 Win11 自动色彩管理（ACM）的显示器上自动启用原生 DirectComposition，在普通 SDR 显示器上自动回退 Cairo + WCS 校色。
+- **查看真 HDR 高光**：在 Windows 显示设置中开启 HDR，并在暗房将 **输出色彩档案（`colorout`）** 设为 `PQ Rec2020` / `HLG Rec2020`（默认 sRGB 会将输出钳位在 1.0 SDR 白）。
+
+### 3. Windows 编译与安装（MSYS2 UCRT64）
+在 MSYS2 **UCRT64** 环境中安装依赖（参见 `packaging/windows/README.md` 与 `.github/workflows/ci.yml`）后编译：
+```bash
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DDONT_USE_INTERNAL_LIBRAW=ON -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=./install -S . -B build
+cmake --build build && cmake --install build
+```
+仓库根目录附带了 [`install_to_system.ps1`](install_to_system.ps1)，以管理员权限运行可将 `./install` 安装到 `C:\Program Files\lighttable` 并创建开始菜单快捷方式（同时保留 `%LOCALAPPDATA%\darktable` 用户图库与预设）。
+
+---
+
+<!-- 以下为原版 darktable README -->
+
 [![icon](/data/pixmaps/idbutton.png?raw=true)](https://www.darktable.org/) darktable [![GitHub Workflow Status (branch)](https://img.shields.io/github/actions/workflow/status/darktable-org/darktable/ci.yml?branch=master)](https://github.com/darktable-org/darktable/actions/workflows/ci.yml?query=branch%3Amaster+is%3Acompleted+event%3Apush) [![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/470/badge)](https://bestpractices.coreinfrastructure.org/projects/470)
 =========
 
