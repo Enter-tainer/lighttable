@@ -1996,13 +1996,9 @@ void init_presets(dt_lib_module_t *self)
   AM("toneequal");
   AM("agx");
   AM("sigmoid");
-  AM("filmicrgb");
   AM("spektrafilm");
   AM("contrastntexture");
   AM("highlights");
-  AM("rgbcurve");
-  AM("rgblevels");
-  AM("negadoctor");
 
   SMG(C_("modulegroup", "color"), "color");
   AM("channelmixerrgb");
@@ -2011,11 +2007,7 @@ void init_presets(dt_lib_module_t *self)
   AM("colorharmonizer");
   AM("primaries");
   AM("satcurvergb");
-  AM("monochrome");
   AM("lut3d");
-  AM("colorchecker");
-  AM("colorreconstruct");
-  AM("colorin");
   AM("colorout");
 
   SMG(C_("modulegroup", "correct"), "correct");
@@ -2030,30 +2022,16 @@ void init_presets(dt_lib_module_t *self)
   AM("retouch");
   AM("liquify");
   AM("hotpixels");
-  AM("atrous");
-  AM("dither");
-  AM("rasterfile");
-  AM("rotatepixels");
-  AM("scalepixels");
 
   SMG(C_("modulegroup", "effect"), "effect");
   AM("diffuse");
   AM("vignette");
   AM("grain");
   AM("graduatednd");
+  AM("blurs");
   AM("borders");
   AM("enlargecanvas");
   AM("watermark");
-  AM("blurs");
-  AM("bloom");
-  AM("soften");
-  AM("splittoning");
-  AM("colorize");
-  AM("colormapping");
-  AM("highpass");
-  AM("lowpass");
-  AM("lowlight");
-  AM("overlay");
   AM("censorize");
 
   dt_lib_presets_add(_("workflow: lighttable"),
