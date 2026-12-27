@@ -34,6 +34,12 @@ darktable 5.8 的底层硬实力其实很顶——全链路 32-bit 浮点线性�
 - **查看真 HDR 高光**：在 Windows 显示设置中开启 HDR，并在暗房将 **输出色彩档案（`colorout`）** 设为 `PQ Rec2020` / `HLG Rec2020`（默认 sRGB 会将输出钳位在 1.0 SDR 白）。
 - **示波器自动跟随输出色彩档案 + HDR 亮度刻度线（`src/common/colorspaces.c`、`src/libs/scopes/hdr_grid.h`）**：默认直方图配置文件改为 **导出配置文件（跟随 `colorout`）**，开启软打样时自动按软打样覆盖。当照片输出为 **PQ Rec2020 / PQ P3** 时，波形图、RGB 分量图与直方图自动切为 ST.2084 nits 刻度（高亮标注 **`203 SDR`** 分界线，附带 `100 / 400 / 1000 / 1600 / 4000 / 10k` nits 刻度并淡琥珀色标识 HDR 高光区）；设为 **HLG** 时自动显示 **`75% SDR`** 分界线；普通 SDR 照片保持原版网格不变。
 
+- **正常人类的默认偏好设置（`data/darktableconfig.xml.in`）**：
+  - 右侧面板滚轮默认滚动侧边栏而非误改滑块（`sidebar_scroll_default = true`）；
+  - 启用模块自动展开、关闭自动收起（`activate_expand = true`），允许同时展开多个模块且不乱跳顶（`single_module = false`、`scroll_to_module = false`）；
+  - 光台左侧集合/文件夹单击切换（`collect/single-click = true`），缩略图常驻显示星标和编辑状态（`expose_statuses = true`）；
+  - 默认启用 AI 功能（`plugins/ai/enabled = true`）、仅在编辑后写入 XMP（`write_sidecar_files = after edit`）、默认开启高质量导出重采样（`high_quality_processing = true`）。
+
 ### 3. Windows 编译与安装（MSYS2 UCRT64）
 在 MSYS2 **UCRT64** 环境中安装依赖（参见 `packaging/windows/README.md` 与 `.github/workflows/ci.yml`）后编译：
 ```bash
