@@ -117,6 +117,7 @@ typedef struct _win32_platform_t
   GtkWidget *toplevel;
   GdkWindow *gdk_window;
   HWND hwnd;
+  gulong configure_handler;
   uint32_t generation;
   _monitor_state_t mon;
   struct _win32_transport_t *transport;
@@ -289,15 +290,26 @@ static void _refresh_monitor(_win32_platform_t *p)
     _report_headroom(p);
 
   if(mode_changed)
-  {
     dt_presenter_window_choose(p->window);
-  }
-  else if(sdr_changed && p->mon.advanced_color)
+
+  if(sdr_changed && p->mon.advanced_color)
   {
     // encoding matrix scales by sdr_white_nits / 80.0: redraw so the layered
     // backend re-encodes the image layer for the new desktop white level
     dt_presenter_window_redraw(p->window);
   }
+}
+
+static gboolean _on_configure_event(GtkWidget *widget,
+                                    GdkEventConfigure *event,
+                                    gpointer data)
+{
+  (void)widget;
+  (void)event;
+  _win32_platform_t *p = static_cast<_win32_platform_t *>(data);
+  if(MonitorFromWindow(p->hwnd, MONITOR_DEFAULTTONEAREST) != p->mon.monitor)
+    _refresh_monitor(p);
+  return FALSE;
 }
 
 static GdkFilterReturn _win32_event_filter(GdkXEvent *xevent,
@@ -731,6 +743,8 @@ static void _paint(GdkFrameClock *clock,
                    _win32_transport_t *t)
 {
   (void)clock;
+  if(t->p && MonitorFromWindow(t->p->hwnd, MONITOR_DEFAULTTONEAREST) != t->p->mon.monitor)
+    _refresh_monitor(t->p);
   if(t->transport.layered) dt_presenter_layered_present(t->transport.layered);
 }
 
@@ -838,6 +852,8 @@ static gboolean _native(dt_presenter_platform_t *self)
 static void _platform_free(dt_presenter_platform_t *self)
 {
   _win32_platform_t *p = reinterpret_cast<_win32_platform_t *>(self);
+  if(p->configure_handler && p->toplevel)
+    g_signal_handler_disconnect(p->toplevel, p->configure_handler);
   if(p->gdk_window)
     gdk_window_remove_filter(p->gdk_window, _win32_event_filter, p);
   g_free(p);
@@ -867,6 +883,8 @@ extern "C" dt_presenter_platform_t *dt_presenter_win32_new(GtkWidget *toplevel,
   p->mon = _query_monitor(hwnd);
 
   gdk_window_add_filter(gdk_window, _win32_event_filter, p);
+  p->configure_handler = g_signal_connect(toplevel, "configure-event",
+                                          G_CALLBACK(_on_configure_event), p);
 
   p->platform.native = _native;
   p->platform.transport = _transport_new;
