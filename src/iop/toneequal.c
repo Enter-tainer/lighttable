@@ -303,6 +303,7 @@ typedef struct dt_iop_toneequalizer_gui_data_t
   float area_y; // y coordinate
   int area_active_node;
   GtkGesture *area_drag_gesture;
+  guint drag_update_idle;
 
   // Flags for UI events
   gboolean valid_nodes_x;      // TRUE if x coordinates of graph nodes have been inited
@@ -3530,10 +3531,31 @@ static void _area_update_cursor(dt_iop_toneequalizer_gui_data_t *g,
   }
 }
 
+static gboolean _area_drag_commit_idle(gpointer user_data)
+{
+  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
+  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
+  g->drag_update_idle = 0;
+
+  if(self->enabled)
+  {
+    const dt_iop_toneequalizer_params_t *p = self->params;
+    update_exposure_sliders(g, p);
+    dt_dev_add_history_item(darktable.develop, self, FALSE);
+  }
+  return G_SOURCE_REMOVE;
+}
+
 static void _area_finish_drag(dt_iop_module_t *self)
 {
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
   const dt_iop_toneequalizer_params_t *p = self->params;
+
+  if(g->drag_update_idle)
+  {
+    g_source_remove(g->drag_update_idle);
+    g->drag_update_idle = 0;
+  }
 
   if(g->area_dragging)
   {
@@ -3557,6 +3579,7 @@ static void _area_handle_motion(dt_iop_module_t *self,
 
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
   dt_iop_toneequalizer_params_t *p = self->params;
+  gboolean changed = FALSE;
 
   if(g->area_dragging && g->graph_height > 0.0f && g->graph_width > 0.0f)
   {
@@ -3570,14 +3593,17 @@ static void _area_handle_motion(dt_iop_module_t *self,
     // Keep area_dragging active even if a step hits bounds (set_new_params_interactive
     // restores temp_user_params on rejection so pulling back immediately responds).
     if(offset != 0.0f)
-      (void)set_new_params_interactive(cursor_exposure, offset,
-                                       g->sigma * g->sigma / 2.0f, g, p);
+      changed = set_new_params_interactive(cursor_exposure, offset,
+                                           g->sigma * g->sigma / 2.0f, g, p);
     dt_iop_gui_leave_critical_section(self);
   }
 
   dt_iop_gui_enter_critical_section(self);
   _area_update_cursor(g, x, y);
   dt_iop_gui_leave_critical_section(self);
+
+  if(changed && !g->drag_update_idle)
+    g->drag_update_idle = g_idle_add(_area_drag_commit_idle, self);
 
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
@@ -4032,7 +4058,12 @@ void gui_init(dt_iop_module_t *self)
 
 void gui_cleanup(dt_iop_module_t *self)
 {
-  const dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
+  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
+  if(g->drag_update_idle)
+  {
+    g_source_remove(g->drag_update_idle);
+    g->drag_update_idle = 0;
+  }
   self->request_color_pick = DT_REQUEST_COLORPICK_OFF;
 
   dt_conf_set_int("plugins/darkroom/toneequal/gui_page",
