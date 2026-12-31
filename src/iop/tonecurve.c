@@ -56,6 +56,19 @@ static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
                                                  gdouble x,
                                                  gdouble y,
                                                  dt_iop_module_t *self);
+static void _area_button_release(GtkGestureSingle *gesture,
+                                 gint n_press,
+                                 gdouble x,
+                                 gdouble y,
+                                 dt_iop_module_t *self);
+static void _area_drag_update(GtkGestureDrag *gesture,
+                              gdouble offset_x,
+                              gdouble offset_y,
+                              dt_iop_module_t *self);
+static void _area_drag_end(GtkGestureDrag *gesture,
+                           gdouble offset_x,
+                           gdouble offset_y,
+                           dt_iop_module_t *self);
 static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
                                            gint n_press,
                                            gdouble x,
@@ -125,6 +138,8 @@ typedef struct dt_iop_tonecurve_gui_data_t
   tonecurve_channel_t channel;
   double mouse_x, mouse_y;
   int selected;
+  gboolean dragging;
+  GtkGesture *area_drag_gesture;
   float draw_xs[DT_IOP_TONECURVE_RES], draw_ys[DT_IOP_TONECURVE_RES];
   float draw_min_xs[DT_IOP_TONECURVE_RES], draw_min_ys[DT_IOP_TONECURVE_RES];
   float draw_max_xs[DT_IOP_TONECURVE_RES], draw_max_ys[DT_IOP_TONECURVE_RES];
@@ -1309,7 +1324,13 @@ void gui_init(dt_iop_module_t *self)
                         | GDK_BUTTON_RELEASE_MASK
                         | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
                         | darktable.gui->scroll_mask);
-  dt_gui_connect_click(g->area, dt_iop_tonecurve_button_press, NULL, self);
+  GtkGestureSingle *click =
+    dt_gui_connect_click(g->area, dt_iop_tonecurve_button_press, _area_button_release, self);
+  GtkGesture *drag =
+    dt_gui_connect_drag(g->area, NULL, _area_drag_end, _area_drag_update, self);
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag), 0);
+  gtk_gesture_group(drag, GTK_GESTURE(click));
+  g->area_drag_gesture = drag;
   dt_gui_connect_motion(g->area, dt_iop_tonecurve_motion_notify, NULL, dt_iop_tonecurve_leave_notify, self);
   dt_gui_connect_scroll(g->area, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
                                    | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE,
@@ -1757,12 +1778,12 @@ static inline int _add_node(dt_iop_tonecurve_node_t *tonecurve,
   return selected;
 }
 
-static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
-                                                  gdouble x,
-                                                  gdouble y,
-                                                  dt_iop_module_t *self)
+static void _area_handle_motion(GtkWidget *widget,
+                                const gdouble x,
+                                const gdouble y,
+                                const gboolean primary_down,
+                                dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
   dt_iop_tonecurve_gui_data_t *g = self->gui_data;
   dt_iop_tonecurve_params_t *p = self->params;
 
@@ -1793,7 +1814,7 @@ static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
   const float linx = to_lin(mx, g->loglogscale, ch, g->semilog, 0),
               liny = to_lin(my, g->loglogscale, ch, g->semilog, 1);
 
-  if(dt_key_modifier_state() & GDK_BUTTON1_MASK)
+  if(primary_down)
   {
     // got a vertex selected:
     if(g->selected >= 0)
@@ -1839,6 +1860,77 @@ static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
   gtk_widget_queue_draw(widget);
 }
 
+static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
+                                                  gdouble x,
+                                                  gdouble y,
+                                                  dt_iop_module_t *self)
+{
+  dt_iop_tonecurve_gui_data_t *g = self->gui_data;
+  if(g->dragging && g->area_drag_gesture
+     && gtk_gesture_is_active(g->area_drag_gesture))
+    return;
+
+  const gboolean primary_down =
+    g->dragging || ((dt_key_modifier_state() & GDK_BUTTON1_MASK) != 0);
+  _area_handle_motion(dt_gui_get_widget(controller), x, y, primary_down, self);
+}
+
+static void _area_drag_update(GtkGestureDrag *gesture,
+                              gdouble offset_x,
+                              gdouble offset_y,
+                              dt_iop_module_t *self)
+{
+  dt_iop_tonecurve_gui_data_t *g = self->gui_data;
+  if(!g->dragging) return;
+
+  gdouble start_x = 0.0, start_y = 0.0;
+  if(!gtk_gesture_drag_get_start_point(gesture, &start_x, &start_y)) return;
+
+  _area_handle_motion(dt_gui_get_widget(gesture),
+                      start_x + offset_x, start_y + offset_y, TRUE, self);
+}
+
+static void _area_drag_end(GtkGestureDrag *gesture,
+                           gdouble offset_x,
+                           gdouble offset_y,
+                           dt_iop_module_t *self)
+{
+  (void)gesture;
+  (void)offset_x;
+  (void)offset_y;
+  dt_iop_tonecurve_gui_data_t *g = self->gui_data;
+  g->dragging = FALSE;
+}
+
+static void _area_button_release(GtkGestureSingle *gesture,
+                                 gint n_press,
+                                 gdouble x,
+                                 gdouble y,
+                                 dt_iop_module_t *self)
+{
+  (void)n_press;
+  (void)x;
+  (void)y;
+  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  {
+    dt_iop_tonecurve_gui_data_t *g = self->gui_data;
+    g->dragging = FALSE;
+  }
+}
+
+static void _area_button_release(GtkGestureSingle *gesture,
+                                 gint n_press,
+                                 gdouble x,
+                                 gdouble y,
+                                 dt_iop_module_t *self);
+static void _area_drag_update(GtkGestureDrag *gesture,
+                              gdouble offset_x,
+                              gdouble offset_y,
+                              dt_iop_module_t *self);
+static void _area_drag_end(GtkGestureDrag *gesture,
+                           gdouble offset_x,
+                           gdouble offset_y,
+                           dt_iop_module_t *self);
 static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
                                                gint n_press,
                                                gdouble x,
@@ -1857,6 +1949,8 @@ static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
 
   if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
   {
+    dt_gui_claim(gesture);
+
     if(n_press >= 1
        && dt_modifier_is(dt_key_modifier_state(), GDK_CONTROL_MASK)
        && nodes < DT_IOP_TONECURVE_MAXNODES
@@ -1949,6 +2043,36 @@ static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
         }
       }
 
+    }
+    else
+    {
+      const int inset = DT_GUI_CURVE_EDITOR_INSET;
+      GtkAllocation allocation;
+      gtk_widget_get_allocation(widget, &allocation);
+      const int width = allocation.width - 2 * inset;
+      const int height = allocation.height - 2 * inset;
+      if(width > 0 && height > 0)
+      {
+        g->mouse_x = x - inset;
+        g->mouse_y = y - inset;
+        const float mx = CLAMP(g->mouse_x, 0, width) / (float)width;
+        const float my = 1.0f - CLAMP(g->mouse_y, 0, height) / (float)height;
+        float min = .07f * .07f;
+        int nearest = -1;
+        for(int k = 0; k < nodes; k++)
+        {
+          const float dy = my - to_log(tonecurve[k].y, g->loglogscale, ch, g->semilog, 1);
+          const float dx = mx - to_log(tonecurve[k].x, g->loglogscale, ch, g->semilog, 0);
+          const float dist = dx * dx + dy * dy;
+          if(dist < min)
+          {
+            min = dist;
+            nearest = k;
+          }
+        }
+        g->selected = nearest;
+      }
+      g->dragging = TRUE;
     }
   }
   else if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_SECONDARY && g->selected >= 0)

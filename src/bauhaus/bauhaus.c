@@ -62,7 +62,10 @@ typedef struct dt_bauhaus_slider_data_t
 
   int is_dragging : 1;  // indicates is mouse is dragging slider
   int is_changed : 1;   // indicates new data
+  int drag_passthrough : 1; // drag initiated via passthrough from another widget
   guint timeout_handle; // used to store id of timeout routine
+  float drag_start_x;   // widget-relative X where current drag started
+  float drag_start_pos; // normalized slider pos when current drag started
   float (*curve)(float, dt_bauhaus_curve_t); // callback function
 } dt_bauhaus_slider_data_t;
 
@@ -134,6 +137,8 @@ struct _DtBauhausWidget
   GtkBorder margin, padding;
   // gap to add to the top padding due to the vertical centering
   int top_gap;
+  // grouped drag controller for both mouse and touchscreen slider drags
+  GtkGesture *drag_gesture;
 
   // goes last, might extend past the end:
   union
@@ -4169,18 +4174,14 @@ static void _widget_button_press(GtkGestureSingle *gesture,
     _slider_zoom_range(w, 0); // reset zoom range to soft min/max
     _slider_zoom_toast(w);
   }
-  else
+  else if(button == GDK_BUTTON_PRIMARY)
   {
     dt_bauhaus_slider_data_t *d = &w->slider;
     d->is_dragging = -1;
-    if(!dt_modifier_eq(gesture, 0) || passthrough_from_histogram)
-      bh->mouse_x = x;
-    else if(pos <= 1.0f && y > .5 * bh->line_height + w->margin.top + w->padding.top)
-    {
-      bh->mouse_x = NAN;
-      w->slider.timeout_handle = G_MAXUINT;
-      _slider_set_normalized(w, pos);
-    }
+    d->drag_passthrough = passthrough_from_histogram ? 1 : 0;
+    d->drag_start_x = (float)x;
+    d->drag_start_pos = d->pos;
+    bh->mouse_x = x;
   }
 
   dt_gui_claim(gesture);
@@ -4200,7 +4201,10 @@ static void _widget_button_release(GtkGestureSingle *gesture,
 
   dt_bauhaus_slider_data_t *d = &w->slider;
   if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  {
     d->is_dragging = 0;
+    d->drag_passthrough = 0;
+  }
 }
 
 static void _widget_button_stopped(GtkGestureSingle *gesture,
@@ -4212,6 +4216,80 @@ static void _widget_button_stopped(GtkGestureSingle *gesture,
     _slider_value_change_dragging(w);
 }
 
+static void _slider_drag_to(dt_bauhaus_widget_t *w,
+                            const double x,
+                            const GdkModifierType motion_state)
+{
+  dt_bauhaus_slider_data_t *d = &w->slider;
+  dt_bauhaus_t *bh = darktable.bauhaus;
+  const float width = _widget_width(w);
+  if(width <= 0.0f) return;
+
+  if(dt_modifier_is(motion_state, 0) && !d->drag_passthrough)
+  {
+    const float raw_pos = d->drag_start_pos + (float)(x - d->drag_start_x) / width;
+    const float clamped = CLAMP(raw_pos, 0.0f, 1.0f);
+    _slider_set_normalized(w, clamped);
+    // Re-anchor at either bound so reversing drag responds immediately with no dead zone.
+    if(raw_pos != clamped)
+    {
+      d->drag_start_x = (float)x;
+      d->drag_start_pos = d->pos;
+    }
+    bh->mouse_x = x;
+  }
+  else
+  {
+    const float scaled_step =
+      width * dt_bauhaus_slider_get_step(GTK_WIDGET(w)) / (d->max - d->min);
+    if(scaled_step > 0.0f)
+    {
+      const float steps = floorf((x - bh->mouse_x) / scaled_step);
+      _slider_add_step(GTK_WIDGET(w), copysignf(1, d->factor) * steps,
+                       motion_state, FALSE);
+      bh->mouse_x += steps * scaled_step;
+    }
+    d->drag_start_x = (float)x;
+    d->drag_start_pos = d->pos;
+  }
+  darktable.control->element = DT_ACTION_ELEMENT_VALUE;
+}
+
+static void _widget_drag_update(GtkGestureDrag *gesture,
+                                const gdouble offset_x,
+                                const gdouble offset_y,
+                                GtkWidget *widget)
+{
+  (void)offset_y;
+  dt_bauhaus_widget_t *w = DT_BAUHAUS_WIDGET(widget);
+  if(w->type != DT_BAUHAUS_SLIDER || !w->slider.is_dragging) return;
+
+  gdouble start_x = 0.0, start_y = 0.0;
+  if(!gtk_gesture_drag_get_start_point(gesture, &start_x, &start_y)) return;
+
+  const double x = start_x + offset_x;
+  if(offset_x == 0.0 && darktable.bauhaus->mouse_x == (float)x) return;
+
+  _slider_drag_to(w, x, dt_key_modifier_state());
+  gtk_widget_queue_draw(widget);
+}
+
+static void _widget_drag_end(GtkGestureDrag *gesture,
+                             const gdouble offset_x,
+                             const gdouble offset_y,
+                             GtkWidget *widget)
+{
+  (void)gesture;
+  (void)offset_x;
+  (void)offset_y;
+  dt_bauhaus_widget_t *w = DT_BAUHAUS_WIDGET(widget);
+  if(w->type == DT_BAUHAUS_SLIDER)
+  {
+    w->slider.is_dragging = 0;
+    w->slider.drag_passthrough = 0;
+  }
+}
+
 static void _widget_motion(GtkEventControllerMotion *controller,
                            const double x,
                            const double y,
@@ -4219,7 +4297,6 @@ static void _widget_motion(GtkEventControllerMotion *controller,
 {
   dt_bauhaus_widget_t *w = DT_BAUHAUS_WIDGET(widget);
   dt_bauhaus_slider_data_t *d = &w->slider;
-  dt_bauhaus_t *bh = darktable.bauhaus;
 
   const float width = _widget_width(w);
   const float pos = (x - w->margin.left - w->padding.left) / width;
@@ -4238,20 +4315,9 @@ static void _widget_motion(GtkEventControllerMotion *controller,
   }
   else if(d->is_dragging)
   {
-    if(dt_isnan(bh->mouse_x))
+    if(!w->drag_gesture || !gtk_gesture_is_active(w->drag_gesture))
     {
-      if(dt_modifier_eq(controller, 0))
-        _slider_set_normalized(w, pos);
-      else
-        bh->mouse_x = x;
-    }
-    else
-    {
-      const float scaled_step =
-        width * dt_bauhaus_slider_get_step(widget) / (d->max - d->min);
-      const float steps = floorf((x - bh->mouse_x) / scaled_step);
-      // the current event may be NULL for synthetic motions; fall back to
-      // the global keyboard state in that case
+      // Fallback for synthetic/passthrough motions not driven by this widget's drag gesture.
       GdkEvent *const event =
         dt_gui_get_current_event(GTK_EVENT_CONTROLLER(controller));
       const GdkModifierType motion_state = event ? dt_gdk_event_get_state(event)
@@ -4259,12 +4325,8 @@ static void _widget_motion(GtkEventControllerMotion *controller,
 #if !GTK_CHECK_VERSION(4, 0, 0)
       if(event) gdk_event_free(event);
 #endif
-      _slider_add_step(widget, copysignf(1, d->factor) * steps,
-                       motion_state, FALSE);
-
-      bh->mouse_x += steps * scaled_step;
+      _slider_drag_to(w, x, motion_state);
     }
-    darktable.control->element = DT_ACTION_ELEMENT_VALUE;
   }
   else
   {
@@ -4321,6 +4383,12 @@ static void dt_bh_init(DtBauhausWidget *w)
     dt_gui_connect_click(w, _widget_button_press, _widget_button_release, widget);
   gtk_gesture_single_set_button(gesture, 0);
   g_signal_connect(gesture, "stopped", G_CALLBACK(_widget_button_stopped), w);
+
+  GtkGesture *drag =
+    dt_gui_connect_drag(w, NULL, _widget_drag_end, _widget_drag_update, widget);
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag), 0);
+  gtk_gesture_group(drag, GTK_GESTURE(gesture));
+  w->drag_gesture = drag;
 
   dt_gui_connect_motion(w, _widget_motion, _widget_enter, _widget_leave, widget);
 

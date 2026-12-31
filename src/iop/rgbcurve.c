@@ -86,6 +86,8 @@ typedef struct dt_iop_rgbcurve_gui_data_t
   rgbcurve_channel_t channel;
   double mouse_x, mouse_y;
   int selected;
+  gboolean dragging;
+  GtkGesture *area_drag_gesture;
   float draw_ys[DT_IOP_RGBCURVE_RES];
   float draw_min_ys[DT_IOP_RGBCURVE_RES];
   float draw_max_ys[DT_IOP_RGBCURVE_RES];
@@ -1166,12 +1168,12 @@ finally:
   return TRUE;
 }
 
-static void _area_motion_notify_callback(GtkEventControllerMotion *controller,
-                                                   gdouble x,
-                                                   gdouble y,
-                                                   dt_iop_module_t *self)
+static void _area_handle_motion(GtkWidget *widget,
+                                const gdouble x,
+                                const gdouble y,
+                                const gboolean primary_down,
+                                dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
   dt_iop_rgbcurve_gui_data_t *g = self->gui_data;
   dt_iop_rgbcurve_params_t *p = self->params;
 
@@ -1191,7 +1193,7 @@ static void _area_motion_notify_callback(GtkEventControllerMotion *controller,
     g->mouse_x = CLAMP(x - inset, 0, width) / (float)width;
     g->mouse_y = 1.0 - CLAMP(y - inset, 0, height) / (float)height;
 
-    if(dt_key_modifier_state() & GDK_BUTTON1_MASK)
+    if(primary_down)
     {
       g->offset_x += (mx - g->mouse_x) / g->zoom_factor;
       g->offset_y += (my - g->mouse_y) / g->zoom_factor;
@@ -1227,7 +1229,7 @@ static void _area_motion_notify_callback(GtkEventControllerMotion *controller,
   const float linx = _mouse_to_curve(mx, g->zoom_factor, g->offset_x),
               liny = _mouse_to_curve(my, g->zoom_factor, g->offset_y);
 
-  if(dt_key_modifier_state() & GDK_BUTTON1_MASK)
+  if(primary_down)
   {
     // got a vertex selected:
     if(g->selected >= 0)
@@ -1289,6 +1291,64 @@ finally:
   gtk_widget_queue_draw(widget);
 }
 
+static void _area_motion_notify_callback(GtkEventControllerMotion *controller,
+                                                   gdouble x,
+                                                   gdouble y,
+                                                   dt_iop_module_t *self)
+{
+  dt_iop_rgbcurve_gui_data_t *g = self->gui_data;
+  if(g->dragging && g->area_drag_gesture
+     && gtk_gesture_is_active(g->area_drag_gesture))
+    return;
+
+  const gboolean primary_down =
+    g->dragging || ((dt_key_modifier_state() & GDK_BUTTON1_MASK) != 0);
+  _area_handle_motion(dt_gui_get_widget(controller), x, y, primary_down, self);
+}
+
+static void _area_drag_update_callback(GtkGestureDrag *gesture,
+                                       const gdouble offset_x,
+                                       const gdouble offset_y,
+                                       dt_iop_module_t *self)
+{
+  dt_iop_rgbcurve_gui_data_t *g = self->gui_data;
+  if(!g->dragging) return;
+
+  gdouble start_x = 0.0, start_y = 0.0;
+  if(!gtk_gesture_drag_get_start_point(gesture, &start_x, &start_y)) return;
+
+  _area_handle_motion(dt_gui_get_widget(gesture),
+                      start_x + offset_x, start_y + offset_y, TRUE, self);
+}
+
+static void _area_drag_end_callback(GtkGestureDrag *gesture,
+                                    const gdouble offset_x,
+                                    const gdouble offset_y,
+                                    dt_iop_module_t *self)
+{
+  (void)gesture;
+  (void)offset_x;
+  (void)offset_y;
+  dt_iop_rgbcurve_gui_data_t *g = self->gui_data;
+  g->dragging = FALSE;
+}
+
+static void _area_button_release_callback(GtkGestureSingle *gesture,
+                                          gint n_press,
+                                          gdouble x,
+                                          gdouble y,
+                                          dt_iop_module_t *self)
+{
+  (void)n_press;
+  (void)x;
+  (void)y;
+  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  {
+    dt_iop_rgbcurve_gui_data_t *g = self->gui_data;
+    g->dragging = FALSE;
+  }
+}
+
 static void _area_button_press_callback(GtkGestureSingle *gesture,
                                                    gint n_press,
                                                    gdouble x,
@@ -1310,6 +1370,8 @@ static void _area_button_press_callback(GtkGestureSingle *gesture,
 
   if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
   {
+    dt_gui_claim(gesture);
+
     if(dt_modifier_is(dt_key_modifier_state(), GDK_CONTROL_MASK)
        && nodes < DT_IOP_RGBCURVE_MAXNODES && g->selected == -1)
     {
@@ -1401,6 +1463,38 @@ static void _area_button_press_callback(GtkGestureSingle *gesture,
           gtk_widget_queue_draw(GTK_WIDGET(g->area));
         }
       }
+    }
+    else
+    {
+      // Initialize pointer coords and nearest node directly on press so
+      // touchscreens (no pre-press hover) can grab and drag nodes cleanly.
+      const int inset = DT_GUI_CURVE_EDITOR_INSET;
+      GtkAllocation allocation;
+      gtk_widget_get_allocation(widget, &allocation);
+      const int width = allocation.width - 2 * inset;
+      const int height = allocation.height - 2 * inset;
+      if(width > 0 && height > 0)
+      {
+        g->mouse_x = CLAMP(x - inset, 0, width) / (float)width;
+        g->mouse_y = 1.0 - CLAMP(y - inset, 0, height) / (float)height;
+        float min = .07f * .07f;
+        int nearest = -1;
+        for(int k = 0; k < nodes; k++)
+        {
+          const float dy = g->mouse_y - _curve_to_mouse(curve_nodes[k].y,
+                                                        g->zoom_factor, g->offset_y);
+          const float dx = g->mouse_x - _curve_to_mouse(curve_nodes[k].x,
+                                                        g->zoom_factor, g->offset_x);
+          const float dist = dx * dx + dy * dy;
+          if(dist < min)
+          {
+            min = dist;
+            nearest = k;
+          }
+        }
+        g->selected = nearest;
+      }
+      g->dragging = TRUE;
     }
   }
   else if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_SECONDARY && g->selected >= 0)
@@ -1537,7 +1631,13 @@ void gui_init(dt_iop_module_t *self)
                         | GDK_BUTTON_RELEASE_MASK
                         | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
                         | darktable.gui->scroll_mask);
-  dt_gui_connect_click(g->area, _area_button_press_callback, NULL, self);
+  GtkGestureSingle *click =
+    dt_gui_connect_click(g->area, _area_button_press_callback, _area_button_release_callback, self);
+  GtkGesture *drag =
+    dt_gui_connect_drag(g->area, NULL, _area_drag_end_callback, _area_drag_update_callback, self);
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag), 0);
+  gtk_gesture_group(drag, GTK_GESTURE(click));
+  g->area_drag_gesture = drag;
   dt_gui_connect_motion(g->area, _area_motion_notify_callback, NULL, _area_leave_notify_callback, self);
   dt_gui_connect_scroll(g->area, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
                                    | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE,

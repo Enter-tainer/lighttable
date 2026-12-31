@@ -502,12 +502,10 @@ static void _gradient_slider_button_pressed(GtkGestureSingle *gesture,
   dt_gui_claim(gesture);
 }
 
-static void _gradient_slider_motion(GtkEventControllerMotion *controller,
-                                    gdouble x,
-                                    gdouble y,
-                                    gpointer user_data)
+static void _gradient_slider_drag_to(GtkWidget *widget,
+                                     const gdouble x,
+                                     const gdouble y)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
   GtkDarktableGradientSlider *gslider = DTGTK_GRADIENT_SLIDER(widget);
 
   if(gslider->is_dragging && gslider->selected != -1 && !gslider->do_reset)
@@ -534,6 +532,37 @@ static void _gradient_slider_motion(GtkEventControllerMotion *controller,
   }
 
   if(gslider->selected != -1) gtk_widget_grab_focus(widget);
+}
+
+static void _gradient_slider_drag_update(GtkGestureDrag *gesture,
+                                         const gdouble offset_x,
+                                         const gdouble offset_y,
+                                         gpointer user_data)
+{
+  (void)user_data;
+  GtkWidget *widget = dt_gui_get_widget(gesture);
+  GtkDarktableGradientSlider *gslider = DTGTK_GRADIENT_SLIDER(widget);
+  if(!gslider->is_dragging) return;
+
+  gdouble start_x = 0.0, start_y = 0.0;
+  if(!gtk_gesture_drag_get_start_point(gesture, &start_x, &start_y)) return;
+
+  _gradient_slider_drag_to(widget, start_x + offset_x, start_y + offset_y);
+}
+
+static void _gradient_slider_motion(GtkEventControllerMotion *controller,
+                                    gdouble x,
+                                    gdouble y,
+                                    gpointer user_data)
+{
+  (void)user_data;
+  GtkWidget *widget = dt_gui_get_widget(controller);
+  GtkDarktableGradientSlider *gslider = DTGTK_GRADIENT_SLIDER(widget);
+  if(gslider->is_dragging && gslider->drag_gesture
+     && gtk_gesture_is_active(gslider->drag_gesture))
+    return;
+
+  _gradient_slider_drag_to(widget, x, y);
 }
 
 static void _gradient_slider_button_released(GtkGestureSingle *gesture,
@@ -667,8 +696,14 @@ static void _gradient_slider_init(GtkDarktableGradientSlider *gslider)
   // route the input through controllers, which exist in both.  n_press
   // replaces the GDK_2BUTTON_PRESS reset check, the DISCRETE scroll proxy
   // replaces the unit-delta accumulator.
-  dt_gui_connect_click(widget, _gradient_slider_button_pressed,
-                       _gradient_slider_button_released, NULL);
+  GtkGestureSingle *click =
+    dt_gui_connect_click(widget, _gradient_slider_button_pressed,
+                         _gradient_slider_button_released, NULL);
+  GtkGesture *drag =
+    dt_gui_connect_drag(widget, NULL, NULL, _gradient_slider_drag_update, NULL);
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag), 0);
+  gtk_gesture_group(drag, GTK_GESTURE(click));
+  gslider->drag_gesture = drag;
   dt_gui_connect_motion(widget, _gradient_slider_motion,
                         _gradient_slider_enter, _gradient_slider_leave, NULL);
   dt_gui_connect_scroll(widget,

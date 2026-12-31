@@ -281,6 +281,7 @@ typedef struct dt_iop_colorequal_gui_data_t
   gboolean on_node;
   int selected;
   float points[NODES+1][2];
+  GtkGesture *area_drag_gesture;
 
   // Hue read under mouse cursor (degrees, GUI space 0..360)
   float cursor_hue;
@@ -3531,10 +3532,26 @@ static void _area_scrolled_callback(GtkEventControllerScroll *controller,
   gtk_widget_queue_draw(widget);
 }
 
-static void _area_motion_notify_callback(GtkEventControllerMotion *controller,
-                                          gdouble x,
-                                          gdouble y,
-                                          dt_iop_module_t *self)
+static void _area_pick_node(dt_iop_colorequal_gui_data_t *g,
+                            const gdouble x,
+                            const gdouble y,
+                            const float epsilon)
+{
+  const float step = g->points[1][0] - g->points[0][0];
+  if(step == 0.0f) return;
+
+  const int oldsel = g->selected;
+  const int oldon = g->on_node;
+  g->selected = (((int)(((float)x - g->points[0][0]) / step + 0.5f) % NODES) + NODES) % NODES;
+  g->on_node = fabsf(g->points[g->selected][1] - (float)y) < epsilon;
+  darktable.control->element = g->selected;
+  if(oldsel != g->selected || oldon != g->on_node)
+    gtk_widget_queue_draw(GTK_WIDGET(g->area));
+}
+
+static void _area_handle_motion(dt_iop_module_t *self,
+                                const gdouble x,
+                                const gdouble y)
 {
   dt_iop_colorequal_gui_data_t *g = self->gui_data;
 
@@ -3544,18 +3561,46 @@ static void _area_motion_notify_callback(GtkEventControllerMotion *controller,
   if(g->dragging && g->on_node)
     _area_set_pos(g, y);
   else
-  {
-    // look if close to a node
-    const float epsilon = DT_PIXEL_APPLY_DPI(10.0);
-    const int oldsel = g->selected;
-    const int oldon = g->on_node;
-    g->selected = (((int)(((float)x - g->points[0][0])
-                        / (g->points[1][0] - g->points[0][0]) + 0.5f) % NODES) + NODES) % NODES;
-    g->on_node = fabsf(g->points[g->selected][1] - (float)y) < epsilon;
-    darktable.control->element = g->selected;
-    if(oldsel != g->selected || oldon != g->on_node)
-      gtk_widget_queue_draw(GTK_WIDGET(g->area));
-  }
+    _area_pick_node(g, x, y, DT_PIXEL_APPLY_DPI(10.0));
+}
+
+static void _area_drag_update_callback(GtkGestureDrag *gesture,
+                                       const gdouble offset_x,
+                                       const gdouble offset_y,
+                                       dt_iop_module_t *self)
+{
+  dt_iop_colorequal_gui_data_t *g = self->gui_data;
+  if(!g->dragging) return;
+
+  gdouble start_x = 0.0, start_y = 0.0;
+  if(!gtk_gesture_drag_get_start_point(gesture, &start_x, &start_y)) return;
+
+  _area_handle_motion(self, start_x + offset_x, start_y + offset_y);
+}
+
+static void _area_drag_end_callback(GtkGestureDrag *gesture,
+                                    const gdouble offset_x,
+                                    const gdouble offset_y,
+                                    dt_iop_module_t *self)
+{
+  (void)gesture;
+  (void)offset_x;
+  (void)offset_y;
+  dt_iop_colorequal_gui_data_t *g = self->gui_data;
+  g->dragging = FALSE;
+}
+
+static void _area_motion_notify_callback(GtkEventControllerMotion *controller,
+                                          gdouble x,
+                                          gdouble y,
+                                          dt_iop_module_t *self)
+{
+  dt_iop_colorequal_gui_data_t *g = self->gui_data;
+  if(g->dragging && g->area_drag_gesture
+     && gtk_gesture_is_active(g->area_drag_gesture))
+    return;
+
+  _area_handle_motion(self, x, y);
 }
 
 static void _area_leave_callback(GtkEventControllerMotion *controller,
@@ -3583,10 +3628,18 @@ static void _area_button_press_callback(GtkGestureSingle *gesture,
   }
   else if(button == GDK_BUTTON_PRIMARY)
   {
+    dt_gui_claim(gesture);
     if(n_press >= 2)
       _area_reset_nodes(g);
     else
+    {
+      // Pick the node directly from press coordinates so touchscreens
+      // (no pre-press hover) can grab and drag nodes on the first touch.
+      g->graph_cursor_x = (float)x;
+      g->graph_cursor_valid = TRUE;
+      _area_pick_node(g, x, y, DT_PIXEL_APPLY_DPI(32.0));
       g->dragging = TRUE;
+    }
   }
   else
   {
@@ -3811,7 +3864,13 @@ void gui_init(dt_iop_module_t *self)
                         GDK_POINTER_MOTION_MASK | GDK_BUTTON_PRESS_MASK
                         | GDK_BUTTON_RELEASE_MASK
                         | darktable.gui->scroll_mask);
-  dt_gui_connect_click_all(g->area, _area_button_press_callback, _area_button_release_callback, self);
+  GtkGestureSingle *click =
+    dt_gui_connect_click_all(g->area, _area_button_press_callback, _area_button_release_callback, self);
+  GtkGesture *drag =
+    dt_gui_connect_drag(g->area, NULL, _area_drag_end_callback, _area_drag_update_callback, self);
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag), 0);
+  gtk_gesture_group(drag, GTK_GESTURE(click));
+  g->area_drag_gesture = drag;
   dt_gui_connect_motion(g->area, _area_motion_notify_callback, NULL, _area_leave_callback, self);
   dt_gui_connect_scroll(g->area, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
                                         | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE,

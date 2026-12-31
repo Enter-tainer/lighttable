@@ -119,6 +119,7 @@ struct _GtkDarktableGradientSlider
   gint css_marker_height;
   gboolean css_metrics_valid;
   guint timeout_handle;
+  GtkGesture *drag_gesture;
   float (*scale_callback)(GtkWidget*, float, int); // scale callback function
 };
 

@@ -302,6 +302,7 @@ typedef struct dt_iop_toneequalizer_gui_data_t
   float area_x; // x coordinate of cursor over graph/drawing area
   float area_y; // y coordinate
   int area_active_node;
+  GtkGesture *area_drag_gesture;
 
   // Flags for UI events
   gboolean valid_nodes_x;      // TRUE if x coordinates of graph nodes have been inited
@@ -3501,6 +3502,113 @@ static gboolean area_draw(GtkWidget *widget,
 }
 
 
+static void _area_update_cursor(dt_iop_toneequalizer_gui_data_t *g,
+                                const gdouble x,
+                                const gdouble y)
+{
+  g->area_x = x - g->inset;
+  g->area_y = y;
+  g->area_cursor_valid = (g->area_x > 0.0f
+                          && g->area_x < g->graph_width
+                          && g->area_y > 0.0f
+                          && g->area_y < g->graph_height);
+  g->area_active_node = -1;
+
+  // Search if cursor is close to a node
+  if(g->valid_nodes_x)
+  {
+    const float radius_threshold = fabsf(g->nodes_x[1] - g->nodes_x[0]) * 0.45f;
+    for(int i = 0; i < CHANNELS; ++i)
+    {
+      const float delta_x = fabsf(g->area_x - g->nodes_x[i]);
+      if(delta_x < radius_threshold)
+      {
+        g->area_active_node = i;
+        g->area_cursor_valid = TRUE;
+      }
+    }
+  }
+}
+
+static void _area_finish_drag(dt_iop_module_t *self)
+{
+  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
+  const dt_iop_toneequalizer_params_t *p = self->params;
+
+  if(g->area_dragging)
+  {
+    // Update GUI with new params
+    update_exposure_sliders(g, p);
+
+    dt_dev_add_history_item(darktable.develop, self, FALSE);
+
+    dt_iop_gui_enter_critical_section(self);
+    g->area_dragging = FALSE;
+    dt_iop_gui_leave_critical_section(self);
+  }
+}
+
+static void _area_handle_motion(dt_iop_module_t *self,
+                                const gdouble x,
+                                const gdouble y)
+{
+  DT_GUARD_GUI_UPDATE();
+  if(!self->enabled) return;
+
+  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
+  dt_iop_toneequalizer_params_t *p = self->params;
+
+  if(g->area_dragging && g->graph_height > 0.0f && g->graph_width > 0.0f)
+  {
+    // vertical distance travelled since previous pointer/touch sample
+    dt_iop_gui_enter_critical_section(self);
+    // graph spans over 4 EV
+    const float offset = (-y + g->area_y) / g->graph_height * 4.0f;
+    const float cursor_exposure =
+      CLAMP(g->area_x / g->graph_width * 8.0f - 8.0f, -8.0f, 0.0f);
+
+    // Keep area_dragging active even if a step hits bounds (set_new_params_interactive
+    // restores temp_user_params on rejection so pulling back immediately responds).
+    if(offset != 0.0f)
+      (void)set_new_params_interactive(cursor_exposure, offset,
+                                       g->sigma * g->sigma / 2.0f, g, p);
+    dt_iop_gui_leave_critical_section(self);
+  }
+
+  dt_iop_gui_enter_critical_section(self);
+  _area_update_cursor(g, x, y);
+  dt_iop_gui_leave_critical_section(self);
+
+  gtk_widget_queue_draw(GTK_WIDGET(g->area));
+}
+
+static void _area_drag_update(GtkGestureDrag *gesture,
+                              const gdouble offset_x,
+                              const gdouble offset_y,
+                              dt_iop_module_t *self)
+{
+  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
+  if(!g->area_dragging) return;
+
+  gdouble start_x = 0.0, start_y = 0.0;
+  if(!gtk_gesture_drag_get_start_point(gesture, &start_x, &start_y)) return;
+
+  _area_handle_motion(self, start_x + offset_x, start_y + offset_y);
+}
+
+static void _area_drag_end(GtkGestureDrag *gesture,
+                           const gdouble offset_x,
+                           const gdouble offset_y,
+                           dt_iop_module_t *self)
+{
+  (void)gesture;
+  (void)offset_x;
+  (void)offset_y;
+  DT_GUARD_GUI_UPDATE();
+  if(!self->enabled) return;
+  _area_finish_drag(self);
+}
+
 static void area_leave_notify(GtkEventControllerMotion *controller,
                                dt_iop_module_t *self)
 {
@@ -3509,19 +3617,13 @@ static void area_leave_notify(GtkEventControllerMotion *controller,
 
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
 
-  const dt_iop_toneequalizer_params_t *p = self->params;
+  // When a drag is active, let the grouped GtkGestureDrag / release handler
+  // finish it cleanly instead of aborting whenever a finger crosses the edge.
+  if(g->area_dragging) return;
 
-  if(g->area_dragging)
-  {
-    // cursor left area : force commit to avoid glitches
-    update_exposure_sliders(g, p);
-
-    dt_dev_add_history_item(darktable.develop, self, FALSE);
-  }
   dt_iop_gui_enter_critical_section(self);
   g->area_x = g->inset;
   g->area_y = g->inset;
-  g->area_dragging = FALSE;
   g->area_active_node = -1;
   g->area_cursor_valid = FALSE;
   dt_iop_gui_leave_critical_section(self);
@@ -3549,6 +3651,10 @@ static void area_button_press(GtkGestureSingle *gesture,
     return;
   }
 
+  // Claim the sequence so the sidebar GtkScrolledWindow does not steal
+  // vertical touch drags on the curve.
+  dt_gui_claim(gesture);
+
   if(n_press >= 2)
   {
     dt_iop_toneequalizer_params_t *p = self->params;
@@ -3574,14 +3680,18 @@ static void area_button_press(GtkGestureSingle *gesture,
     return;
   }
 
+  if(!self->enabled)
+    dt_dev_add_history_item(darktable.develop, self, TRUE);
+
   if(self->enabled)
   {
+    // Initialize cursor coordinates directly from press so touchscreens
+    // (which have no pre-press hover motion) start dragging from the touch point.
+    dt_iop_gui_enter_critical_section(self);
+    _area_update_cursor(g, x, y);
     g->area_dragging = TRUE;
+    dt_iop_gui_leave_critical_section(self);
     gtk_widget_queue_draw(GTK_WIDGET(g->area));
-  }
-  else
-  {
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
   }
 }
 
@@ -3591,52 +3701,12 @@ static void area_motion_notify(GtkEventControllerMotion *controller,
                                 gdouble y,
                                 dt_iop_module_t *self)
 {
-  DT_GUARD_GUI_UPDATE();
-  if(!self->enabled) return;
-
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
-  dt_iop_toneequalizer_params_t *p = self->params;
+  if(g->area_dragging && g->area_drag_gesture
+     && gtk_gesture_is_active(g->area_drag_gesture))
+    return;
 
-  if(g->area_dragging)
-  {
-    // vertical distance travelled since button_pressed event
-    dt_iop_gui_enter_critical_section(self);
-    // graph spans over 4 EV
-    const float offset = (-y + g->area_y) / g->graph_height * 4.0f;
-    const float cursor_exposure = g->area_x / g->graph_width * 8.0f - 8.0f;
-
-    // Get the desired correction on exposure channels
-    g->area_dragging = set_new_params_interactive(cursor_exposure, offset,
-                                                  g->sigma * g->sigma / 2.0f, g, p);
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  dt_iop_gui_enter_critical_section(self);
-  g->area_x = x - g->inset;
-  g->area_y = y;
-  g->area_cursor_valid = (g->area_x > 0.0f
-                          && g->area_x < g->graph_width
-                          && g->area_y > 0.0f
-                          && g->area_y < g->graph_height);
-  g->area_active_node = -1;
-
-  // Search if cursor is close to a node
-  if(g->valid_nodes_x)
-  {
-    const float radius_threshold = fabsf(g->nodes_x[1] - g->nodes_x[0]) * 0.45f;
-    for(int i = 0; i < CHANNELS; ++i)
-    {
-      const float delta_x = fabsf(g->area_x - g->nodes_x[i]);
-      if(delta_x < radius_threshold)
-      {
-        g->area_active_node = i;
-        g->area_cursor_valid = TRUE;
-      }
-    }
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  gtk_widget_queue_draw(GTK_WIDGET(g->area));
+  _area_handle_motion(self, x, y);
 }
 
 
@@ -3652,24 +3722,10 @@ static void area_button_release(GtkGestureSingle *gesture,
   if(gtk_gesture_single_get_current_button(gesture) != GDK_BUTTON_PRIMARY)
     return;
 
-  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
-
   // Give focus to module
   dt_iop_request_focus(self);
 
-  const dt_iop_toneequalizer_params_t *p = self->params;
-
-  if(g->area_dragging)
-  {
-    // Update GUI with new params
-    update_exposure_sliders(g, p);
-
-    dt_dev_add_history_item(darktable.develop, self, FALSE);
-
-    dt_iop_gui_enter_critical_section(self);
-    g->area_dragging = FALSE;
-    dt_iop_gui_leave_critical_section(self);
-  }
+  _area_finish_drag(self);
 }
 
 static void area_scroll(GtkEventControllerScroll *controller,
@@ -3844,7 +3900,13 @@ void gui_init(dt_iop_module_t *self)
                         | GDK_BUTTON_RELEASE_MASK
                         | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
                         | darktable.gui->scroll_mask);
-  dt_gui_connect_click(g->area, area_button_press, area_button_release, self);
+  GtkGestureSingle *click =
+    dt_gui_connect_click(g->area, area_button_press, area_button_release, self);
+  GtkGesture *drag =
+    dt_gui_connect_drag(g->area, NULL, _area_drag_end, _area_drag_update, self);
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag), 0);
+  gtk_gesture_group(drag, GTK_GESTURE(click));
+  g->area_drag_gesture = drag;
   dt_gui_connect_motion(g->area, area_motion_notify, NULL, area_leave_notify, self);
   dt_gui_connect_scroll(g->area, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
                                         | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE,
