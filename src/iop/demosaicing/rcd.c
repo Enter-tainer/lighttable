@@ -415,8 +415,6 @@ static cl_int process_rcd_cl(dt_iop_module_t *self,
   cl_mem rgb2 = NULL;
   cl_mem VH_dir = NULL;
   cl_mem PQ_dir = NULL;
-  cl_mem VP_diff = NULL;
-  cl_mem HQ_diff = NULL;
 
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
 
@@ -424,7 +422,8 @@ static cl_int process_rcd_cl(dt_iop_module_t *self,
   dev_tmp = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
   if(dev_tmp == NULL) goto error;
 
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_border_interpolate, width, height,
+  err = dt_opencl_enqueue_kernel_1d_args(devid, gd->kernel_border_interpolate_rcd,
+        6 * width + 6 * (height - 6),
         CLARG(dev_in), CLARG(dev_tmp), CLARG(width), CLARG(height), CLARG(filters));
   if(err != CL_SUCCESS) goto error;
 
@@ -468,23 +467,17 @@ static cl_int process_rcd_cl(dt_iop_module_t *self,
   err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
   cfa = dt_opencl_alloc_device_buffer(devid, bsize);
   VH_dir = dt_opencl_alloc_device_buffer(devid, bsize);
-  PQ_dir = dt_opencl_alloc_device_buffer(devid, bsize);
-  VP_diff = dt_opencl_alloc_device_buffer(devid, bsize);
-  HQ_diff = dt_opencl_alloc_device_buffer(devid, bsize);
+  PQ_dir = dt_opencl_alloc_device_buffer(devid, sizeof(float) * height * ((width + 1) / 2));
   rgb0 = dt_opencl_alloc_device_buffer(devid, bsize);
   rgb1 = dt_opencl_alloc_device_buffer(devid, bsize);
   rgb2 = dt_opencl_alloc_device_buffer(devid, bsize);
-  if(cfa == NULL || VH_dir == NULL || PQ_dir == NULL || VP_diff == NULL || HQ_diff == NULL || rgb0 == NULL || rgb1 == NULL || rgb2 == NULL)
+  if(cfa == NULL || VH_dir == NULL || PQ_dir == NULL || rgb0 == NULL || rgb1 == NULL || rgb2 == NULL)
     goto error;
 
-  // populate data
   float scaler = 1.0f / dt_iop_get_processed_maximum(piece);
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rcd_populate, width, height,
-        CLARG(dev_in), CLARG(cfa), CLARG(rgb0), CLARG(rgb1), CLARG(rgb2), CLARG(width), CLARG(height),
-        CLARG(filters), CLARG(scaler));
-  if(err != CL_SUCCESS) goto error;
 
-  // Step 1.1: Calculate a squared vertical and horizontal high pass filter on color differences
+  // Step 0 + 1.1: populate the raw planes and calculate a squared vertical and
+  // horizontal high pass filter on color differences
   // Step 1.2: Calculate vertical and horizontal local discrimination
   dt_opencl_local_buffer_t locopt
       = (dt_opencl_local_buffer_t){ .xoffset = 8, .xfactor = 1, .yoffset = 8, .yfactor = 1,
@@ -494,34 +487,38 @@ static cl_int process_rcd_cl(dt_iop_module_t *self,
   err = dt_opencl_local_buffer_opt(devid, gd->kernel_rcd_step_1, &locopt);
   if(err != CL_SUCCESS) goto error;
 
-  // Fused step1 code with locals.
+  // Fused populate + step1 code with locals.
   const size_t sizes[2] = { ROUNDUP(width, locopt.sizex), ROUNDUP(height, locopt.sizey) };
   const size_t local[2] = { locopt.sizex, locopt.sizey };
   err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_rcd_step_1, sizes, local,
-      CLARG(cfa), CLARG(VH_dir), CLARG(width), CLARG(height),
+      CLARG(dev_in), CLARG(cfa), CLARG(rgb0), CLARG(rgb1), CLARG(rgb2), CLARG(VH_dir),
+      CLARG(width), CLARG(height), CLARG(filters), CLARG(scaler),
       CLLOCAL(sizeof(float) * (locopt.sizex + 8) * (locopt.sizey + 8)));
   if(err != CL_SUCCESS) goto error;
 
-  // Step 2: Low pass filter incorporating green, red and blue local samples from the raw data
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rcd_step_2, width / 2, height,
-        CLARG(PQ_dir), CLARG(cfa), CLARG(width), CLARG(height), CLARG(filters));
-  if(err != CL_SUCCESS) goto error;
+  // Fused step 2 + 3: low pass filter and green at blue/red CFA positions
+  // Local tile: raw cfa 24x40, lpf 20x18, VH_dir 18x34.
+  {
+    const size_t sizes23[2] = { ROUNDUP(width / 2, 16), ROUNDUP(height, 16) };
+    const size_t local23[2] = { 16, 16 };
+    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_rcd_step_3, sizes23, local23,
+          CLARG(cfa), CLARG(rgb1), CLARG(VH_dir), CLARG(width), CLARG(height), CLARG(filters),
+          CLLOCAL(sizeof(float) * (24 * 40 + 20 * 18 + 18 * 34)));
+    if(err != CL_SUCCESS) goto error;
+  }
 
-  // Step 3: populate the green channel at blue and red CFA positions
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rcd_step_3, width / 2, height,
-      CLARG(PQ_dir), CLARG(cfa), CLARG(rgb1), CLARG(VH_dir), CLARG(width), CLARG(height), CLARG(filters));
-  if(err != CL_SUCCESS) goto error;
+  // Fused step 4.0 + 4.1: P/Q high pass and diagonal discrimination
+  // Local tile: raw cfa 24x41, p_diff 18x18, q_diff 18x18.
+  {
+    const size_t sizes41[2] = { ROUNDUP((width + 1) / 2, 16), ROUNDUP(height, 16) };
+    const size_t local41[2] = { 16, 16 };
+    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_rcd_step_4_1, sizes41, local41,
+          CLARG(cfa), CLARG(PQ_dir), CLARG(width), CLARG(height), CLARG(filters),
+          CLLOCAL(sizeof(float) * (24 * 41 + 2 * 18 * 18)));
+    if(err != CL_SUCCESS) goto error;
+  }
 
-  // Step 4.0: Calculate a squared P/Q diagonals high pass filter on color differences
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rcd_step_4_0, width / 2, height,
-      CLARG(cfa), CLARG(VP_diff), CLARG(HQ_diff), CLARG(width), CLARG(height), CLARG(filters));
-  if(err != CL_SUCCESS) goto error;
-
-  // Step 4.1: calculate P/Q diagonal local discrimination
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rcd_step_4_1, width / 2, height,
-        CLARG(PQ_dir), CLARG(VP_diff), CLARG(HQ_diff), CLARG(width), CLARG(height), CLARG(filters));
-  if(err != CL_SUCCESS) goto error;
-
+  scaler = dt_iop_get_processed_maximum(piece);
   // Step 4.2: populate the red and blue channels at blue and red CFA positions
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rcd_step_4_2, width / 2, height,
         CLARG(PQ_dir), CLARG(rgb0), CLARG(rgb1), CLARG(rgb2), CLARG(width), CLARG(height), CLARG(filters));
@@ -532,7 +529,6 @@ static cl_int process_rcd_cl(dt_iop_module_t *self,
         CLARG(VH_dir), CLARG(rgb0), CLARG(rgb1), CLARG(rgb2), CLARG(width), CLARG(height), CLARG(filters));
   if(err != CL_SUCCESS) goto error;
 
-  scaler = dt_iop_get_processed_maximum(piece);
   // write output
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rcd_write_output, width, height,
         CLARG(dev_out), CLARG(rgb0), CLARG(rgb1), CLARG(rgb2), CLARG(width), CLARG(height), CLARG(scaler), CLARGINT(RCD_MARGIN));
@@ -545,8 +541,6 @@ error:
   dt_opencl_release_mem_object(rgb2);
   dt_opencl_release_mem_object(VH_dir);
   dt_opencl_release_mem_object(PQ_dir);
-  dt_opencl_release_mem_object(VP_diff);
-  dt_opencl_release_mem_object(HQ_diff);
 
   if(err != CL_SUCCESS)
     dt_print(DT_DEBUG_OPENCL, "[opencl_demosaic] rcd problem '%s'", cl_errstr(err));

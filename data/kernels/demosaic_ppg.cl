@@ -557,6 +557,15 @@ ppg_demosaic_green (read_only image2d_t in,
   const int xul = mul24(xgid, xlsz) - 3;
   const int yul = mul24(ygid, ylsz) - 3;
 
+  // the interior of the image is left to the main demosaicer; a work group
+  // lying completely inside the border band below has no pixels to write, so
+  // skip loading its tile at all. Likewise for groups outside the 3 pixel rim.
+  const int x0 = mul24(xgid, xlsz);
+  const int y0 = mul24(ygid, ylsz);
+  if(x0 >= border && x0 + xlsz <= width - border
+     && y0 >= border && y0 + ylsz <= height - border) return;
+  if(x0 + xlsz <= 3 || x0 >= width - 3 || y0 + ylsz <= 3 || y0 >= height - 3) return;
+
   // populate local memory buffer
   for(int n = 0; n <= maxbuf/lsz; n++)
   {
@@ -666,6 +675,14 @@ ppg_demosaic_redblue (read_only image2d_t in,
   // this is 1 pixel left and above of the work group origin
   const int xul = mul24(xgid, xlsz) - 1;
   const int yul = mul24(ygid, ylsz) - 1;
+
+  // the interior of the image is left to the main demosaicer; skip loading
+  // tiles that cannot write a border pixel (see ppg_demosaic_green)
+  const int x0 = mul24(xgid, xlsz);
+  const int y0 = mul24(ygid, ylsz);
+  if(x0 >= width || y0 >= height) return;
+  if(x0 >= border && x0 + xlsz <= width - border
+     && y0 >= border && y0 + ylsz <= height - border) return;
 
   // populate local memory buffer
   for(int n = 0; n <= maxbuf/lsz; n++)

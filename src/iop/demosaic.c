@@ -214,6 +214,7 @@ typedef struct dt_iop_demosaic_global_data_t
   int kernel_ppg_redblue;
   int kernel_zoom_half_size;
   int kernel_border_interpolate;
+  int kernel_border_interpolate_rcd;
   int kernel_color_smoothing;
   int kernel_zoom_passthrough_monochrome;
   int kernel_vng_lin_interpolate;
@@ -230,15 +231,12 @@ typedef struct dt_iop_demosaic_global_data_t
   int kernel_markesteijn_homo_threshold;
   int kernel_markesteijn_homo_sum;
   int kernel_markesteijn_accu;
-  int kernel_rcd_populate;
-  int kernel_rcd_write_output;
   int kernel_rcd_step_1;
-  int kernel_rcd_step_2;
   int kernel_rcd_step_3;
-  int kernel_rcd_step_4_0;
   int kernel_rcd_step_4_1;
   int kernel_rcd_step_4_2;
   int kernel_rcd_step_4_3;
+  int kernel_rcd_write_output;
   int kernel_amaze_init;
   int kernel_amaze_grad;
   int kernel_amaze_cd;
@@ -1574,15 +1572,13 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_markesteijn_accu = dt_opencl_create_kernel(markesteijn, "markesteijn_accu");
 
   const int rcd = 31; // from programs.conf
-  gd->kernel_rcd_populate = dt_opencl_create_kernel(rcd, "rcd_populate");
-  gd->kernel_rcd_write_output = dt_opencl_create_kernel(rcd, "rcd_write_output");
+  gd->kernel_border_interpolate_rcd = dt_opencl_create_kernel(rcd, "border_interpolate_rcd");
   gd->kernel_rcd_step_1 = dt_opencl_create_kernel(rcd, "rcd_step_1");
-  gd->kernel_rcd_step_2 = dt_opencl_create_kernel(rcd, "rcd_step_2");
   gd->kernel_rcd_step_3 = dt_opencl_create_kernel(rcd, "rcd_step_3");
-  gd->kernel_rcd_step_4_0 = dt_opencl_create_kernel(rcd, "rcd_step_4_0");
   gd->kernel_rcd_step_4_1 = dt_opencl_create_kernel(rcd, "rcd_step_4_1");
   gd->kernel_rcd_step_4_2 = dt_opencl_create_kernel(rcd, "rcd_step_4_2");
   gd->kernel_rcd_step_4_3 = dt_opencl_create_kernel(rcd, "rcd_step_4_3");
+  gd->kernel_rcd_write_output = dt_opencl_create_kernel(rcd, "rcd_write_output");
 
   const int amaze = 51; // from programs.conf
   gd->kernel_amaze_init = dt_opencl_create_kernel(amaze, "amaze_init");
@@ -1647,6 +1643,7 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_green_eq_favg_apply);
   dt_opencl_free_kernel(gd->kernel_ppg_redblue);
   dt_opencl_free_kernel(gd->kernel_border_interpolate);
+  dt_opencl_free_kernel(gd->kernel_border_interpolate_rcd);
   dt_opencl_free_kernel(gd->kernel_color_smoothing);
   dt_opencl_free_kernel(gd->kernel_passthrough_monochrome);
   dt_opencl_free_kernel(gd->kernel_passthrough_color);
@@ -1665,15 +1662,12 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_markesteijn_homo_threshold);
   dt_opencl_free_kernel(gd->kernel_markesteijn_homo_sum);
   dt_opencl_free_kernel(gd->kernel_markesteijn_accu);
-  dt_opencl_free_kernel(gd->kernel_rcd_populate);
-  dt_opencl_free_kernel(gd->kernel_rcd_write_output);
   dt_opencl_free_kernel(gd->kernel_rcd_step_1);
-  dt_opencl_free_kernel(gd->kernel_rcd_step_2);
   dt_opencl_free_kernel(gd->kernel_rcd_step_3);
-  dt_opencl_free_kernel(gd->kernel_rcd_step_4_0);
   dt_opencl_free_kernel(gd->kernel_rcd_step_4_1);
   dt_opencl_free_kernel(gd->kernel_rcd_step_4_2);
   dt_opencl_free_kernel(gd->kernel_rcd_step_4_3);
+  dt_opencl_free_kernel(gd->kernel_rcd_write_output);
   dt_opencl_free_kernel(gd->kernel_amaze_init);
   dt_opencl_free_kernel(gd->kernel_amaze_grad);
   dt_opencl_free_kernel(gd->kernel_amaze_cd);

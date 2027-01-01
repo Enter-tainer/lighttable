@@ -67,10 +67,14 @@ static inline float rcd_hdiff_local(local const float *buf)
   return fsquare(buf[-3] - buf[-1] - buf[1] + buf[3] - 3.0f *(buf[-2] + buf[2]) + 6.0f * buf[0]);
 }
 
-// Step 1.1 + 1.2: preload one CFA tile and derive the directional discrimination locally
-// so we avoid materializing two full-frame high-pass buffers in global memory.
+// Step 0 + 1.1 + 1.2: populate the raw planes and derive the directional
+// discrimination locally from one raw tile, so we neither materialise two
+// full-frame high-pass buffers nor read the raw image a second time in a
+// separate populate pass.
 // helpers and rcd_step_1 from ansel code @aurelienpierre
-__kernel void rcd_step_1(global float *cfa, global float *VH_dir, const int w, const int height, local float *buffer)
+__kernel void rcd_step_1(__read_only image2d_t in, global float *cfa, global float *rgb0, global float *rgb1, global float *rgb2,
+                         global float *VH_dir, const int w, const int height, const unsigned int filters, const float scale,
+                         local float *buffer)
 {
   const int xlsz = get_local_size(0);
   const int ylsz = get_local_size(1);
@@ -91,10 +95,22 @@ __kernel void rcd_step_1(global float *cfa, global float *VH_dir, const int w, c
     if(bufidx >= maxbuf) continue;
     const int xx = clamp(xul + bufidx % stride, 0, w - 1);
     const int yy = clamp(yul + bufidx / stride, 0, height - 1);
-    buffer[bufidx] = cfa[mad24(yy, w, xx)];
+    buffer[bufidx] = scale * fmax(0.0f, Areadsingle(in, xx, yy));
   }
 
   barrier(CLK_LOCAL_MEM_FENCE);
+
+  // write the normalized raw data of the tile owned by this work group
+  const int own_col = get_global_id(0);
+  const int own_row = get_global_id(1);
+  if(own_col < w && own_row < height)
+  {
+    const float val = buffer[(ylid + 2) * stride + xlid + 2];
+    const int idx = mad24(own_row, w, own_col);
+    const int color = FC(own_row, own_col, filters);
+    global float *p = (color == GREEN) ? rgb1 : (color == BLUE) ? rgb2 : rgb0;
+    cfa[idx] = p[idx] = val;
+  }
 
   const int col = 2 + get_global_id(0);
   const int row = 2 + get_global_id(1);
@@ -112,19 +128,6 @@ __kernel void rcd_step_1(global float *cfa, global float *VH_dir, const int w, c
                 ? 0.0f : precise_div(V_Stat, V_Stat + H_Stat);
 }
 
-// Step 2: Low pass filter incorporating green, red and blue local samples from the raw data
-__kernel void rcd_step_2(global float *lpf, global float *cfa, const int w, const int height, const unsigned int filters)
-{
-  const int row = 2 + get_global_id(1);
-  const int col = 2 + (FC(row, 0, filters) & 1) + 2 *get_global_id(0);
-  if((col > w - 3) || (row > height - 3)) return;
-  const int idx = mad24(row, w, col);
-
-  lpf[_half_idx(row, col, w)] = cfa[idx]
-     + 0.5f * (cfa[idx - w    ] + cfa[idx + w    ] + cfa[idx     - 1] + cfa[idx     + 1])
-    + 0.25f * (cfa[idx - w - 1] + cfa[idx - w + 1] + cfa[idx + w - 1] + cfa[idx + w + 1]);
-}
-
 // see comments in cpu code
 static inline float _cardinal_eps(const float grad)
 {
@@ -135,38 +138,94 @@ static inline float _cardinal_eps(const float grad)
   return eps * (1.0f - u * u * (3.0f - 2.0f * u));
 }
 
-// Step 3: Populate the green channel at blue and red CFA positions
-__kernel void rcd_step_3(global float *lpf, global float *cfa, global float *rgb1, global float *VH_Dir, const int w, const int height, const unsigned int filters)
+// Step 2 + 3: Low pass filter and green interpolation at blue and red CFA
+// positions, tiled on the raw CFA in local memory so the low pass does not
+// have to be written to and read back from global memory.
+// Local layout (floats): cfa 24x40, lpf 20x18, VH_dir 18x34.
+#define RCD_S3_CW 40
+#define RCD_S3_CH 24
+#define RCD_S3_LW 18
+#define RCD_S3_LH 20
+#define RCD_S3_VW 34
+#define RCD_S3_VH 18
+
+__kernel void rcd_step_3(global float *cfa, global float *rgb1, global float *VH_Dir, const int w, const int height, const unsigned int filters, local float *tile)
 {
+  local float *lcfa = tile;
+  local float *llpf = lcfa + RCD_S3_CW * RCD_S3_CH;
+  local float *lvh  = llpf + RCD_S3_LW * RCD_S3_LH;
+
+  const int lx = get_local_id(0);
+  const int ly = get_local_id(1);
+  const int lid = mad24(ly, 16, lx);
+  const int h0 = get_group_id(0) * 16;
+  const int r0 = 4 + get_group_id(1) * 16;
+
+  // raw CFA window around the output tile
+  for(int t = lid; t < RCD_S3_CW * RCD_S3_CH; t += 256)
+  {
+    const int ry = t / RCD_S3_CW;
+    const int rx = t - ry * RCD_S3_CW;
+    const int gy = clamp(r0 - 4 + ry, 0, height - 1);
+    const int gx = clamp(2 * h0 + rx, 0, w - 1);
+    lcfa[t] = cfa[mad24(gy, w, gx)];
+  }
+  // directional field window
+  for(int t = lid; t < RCD_S3_VW * RCD_S3_VH; t += 256)
+  {
+    const int ry = t / RCD_S3_VW;
+    const int rx = t - ry * RCD_S3_VW;
+    const int gy = clamp(r0 - 1 + ry, 0, height - 1);
+    const int gx = clamp(2 * h0 + 3 + rx, 0, w - 1);
+    lvh[t] = VH_Dir[mad24(gy, w, gx)];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  // step 2: low pass filter at the non-green positions
+  for(int t = lid; t < RCD_S3_LW * RCD_S3_LH; t += 256)
+  {
+    const int lr = t / RCD_S3_LW;
+    const int lc = t - lr * RCD_S3_LW;
+    const int row = r0 - 2 + lr;
+    const int p = FC(row, 0, filters) & 1;
+    const int idx = (lr + 2) * RCD_S3_CW + 2 * lc + 2 + p;
+    llpf[t] = lcfa[idx]
+      + 0.5f * (lcfa[idx - RCD_S3_CW    ] + lcfa[idx + RCD_S3_CW    ] + lcfa[idx          - 1] + lcfa[idx          + 1])
+      + 0.25f * (lcfa[idx - RCD_S3_CW - 1] + lcfa[idx - RCD_S3_CW + 1] + lcfa[idx + RCD_S3_CW - 1] + lcfa[idx + RCD_S3_CW + 1]);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
   const int row = 4 + get_global_id(1);
-  const int col = 4 + (FC(row, 0, filters) & 1) + 2 * get_global_id(0);
+  const int h = get_global_id(0);
+  const int p = FC(row, 0, filters) & 1;
+  const int col = 4 + p + 2 * h;
   if((col > w - 5) || (row > height - 5)) return;
   const int idx = mad24(row, w, col);
-  const int lidx = _half_idx(row, col, w);
-  const int hw2 = 2 * ((w + 1) / 2); // two rows in the half-width buffer
-  const int w2 = 2 * w;
-  const int w3 = 3 * w;
-  const int w4 = 4 * w;
 
-  // Refined vertical and horizontal local discrimination
-  const float VH_Central_Value   = VH_Dir[idx];
-  const float VH_Neighbourhood_Value = 0.25f * (VH_Dir[idx - w - 1] + VH_Dir[idx - w + 1] + VH_Dir[idx + w - 1] + VH_Dir[idx + w + 1]);
-  const float VH_Disc = (fabs( 0.5f - VH_Central_Value ) < fabs(0.5f - VH_Neighbourhood_Value)) ? VH_Neighbourhood_Value : VH_Central_Value;
+  // step 3: green at red and blue positions
+  const int vrow = ly + 1;
+  const int vcol = 1 + p + 2 * lx;
+  const float VH_Central_Value   = lvh[vrow * RCD_S3_VW + vcol];
+  const float VH_Neighbourhood_Value = 0.25f * (lvh[(vrow - 1) * RCD_S3_VW + vcol - 1] + lvh[(vrow - 1) * RCD_S3_VW + vcol + 1]
+                                               + lvh[(vrow + 1) * RCD_S3_VW + vcol - 1] + lvh[(vrow + 1) * RCD_S3_VW + vcol + 1]);
+  const float VH_Disc = (fabs(0.5f - VH_Central_Value) < fabs(0.5f - VH_Neighbourhood_Value)) ? VH_Neighbourhood_Value : VH_Central_Value;
 
-  const float cfai = cfa[idx];
+  const int cidx = (ly + 4) * RCD_S3_CW + 4 + p + 2 * lx;
+  const float cfai = lcfa[cidx];
   // Cardinal gradients
-  const float N_Grad = eps + fabs(cfa[idx - w] - cfa[idx + w]) + fabs(cfai - cfa[idx - w2]) + fabs(cfa[idx - w] - cfa[idx - w3]) + fabs(cfa[idx - w2] - cfa[idx - w4]);
-  const float S_Grad = eps + fabs(cfa[idx + w] - cfa[idx - w]) + fabs(cfai - cfa[idx + w2]) + fabs(cfa[idx + w] - cfa[idx + w3]) + fabs(cfa[idx + w2] - cfa[idx + w4]);
-  const float W_Grad = eps + fabs(cfa[idx - 1] - cfa[idx + 1]) + fabs(cfai - cfa[idx -  2]) + fabs(cfa[idx - 1] - cfa[idx -  3]) + fabs(cfa[idx -  2] - cfa[idx -  4]);
-  const float E_Grad = eps + fabs(cfa[idx + 1] - cfa[idx - 1]) + fabs(cfai - cfa[idx +  2]) + fabs(cfa[idx + 1] - cfa[idx +  3]) + fabs(cfa[idx +  2] - cfa[idx +  4]);
+  const float N_Grad = eps + fabs(lcfa[cidx - RCD_S3_CW] - lcfa[cidx + RCD_S3_CW]) + fabs(cfai - lcfa[cidx - 2 * RCD_S3_CW]) + fabs(lcfa[cidx - RCD_S3_CW] - lcfa[cidx - 3 * RCD_S3_CW]) + fabs(lcfa[cidx - 2 * RCD_S3_CW] - lcfa[cidx - 4 * RCD_S3_CW]);
+  const float S_Grad = eps + fabs(lcfa[cidx + RCD_S3_CW] - lcfa[cidx - RCD_S3_CW]) + fabs(cfai - lcfa[cidx + 2 * RCD_S3_CW]) + fabs(lcfa[cidx + RCD_S3_CW] - lcfa[cidx + 3 * RCD_S3_CW]) + fabs(lcfa[cidx + 2 * RCD_S3_CW] - lcfa[cidx + 4 * RCD_S3_CW]);
+  const float W_Grad = eps + fabs(lcfa[cidx - 1] - lcfa[cidx + 1]) + fabs(cfai - lcfa[cidx - 2]) + fabs(lcfa[cidx - 1] - lcfa[cidx - 3]) + fabs(lcfa[cidx - 2] - lcfa[cidx - 4]);
+  const float E_Grad = eps + fabs(lcfa[cidx + 1] - lcfa[cidx - 1]) + fabs(cfai - lcfa[cidx + 2]) + fabs(lcfa[cidx + 1] - lcfa[cidx + 3]) + fabs(lcfa[cidx + 2] - lcfa[cidx + 4]);
 
-  const float lfpi = lpf[lidx];
+  const int lidx = (ly + 2) * RCD_S3_LW + lx + 1;
+  const float lfpi = llpf[lidx];
   // Cardinal pixel estimations
   const float cardinal_eps = _cardinal_eps(fmax(fmax(fmax(N_Grad, S_Grad), W_Grad), E_Grad));
-  const float N_Est = precise_div(cfa[idx - w] * (lfpi + lfpi + cardinal_eps), eps + lfpi + lpf[lidx - hw2]);
-  const float S_Est = precise_div(cfa[idx + w] * (lfpi + lfpi + cardinal_eps), eps + lfpi + lpf[lidx + hw2]);
-  const float W_Est = precise_div(cfa[idx - 1] * (lfpi + lfpi + cardinal_eps), eps + lfpi + lpf[lidx - 1]);
-  const float E_Est = precise_div(cfa[idx + 1] * (lfpi + lfpi + cardinal_eps), eps + lfpi + lpf[lidx + 1]);
+  const float N_Est = precise_div(lcfa[cidx - RCD_S3_CW] * (lfpi + lfpi + cardinal_eps), eps + lfpi + llpf[lidx - 2 * RCD_S3_LW]);
+  const float S_Est = precise_div(lcfa[cidx + RCD_S3_CW] * (lfpi + lfpi + cardinal_eps), eps + lfpi + llpf[lidx + 2 * RCD_S3_LW]);
+  const float W_Est = precise_div(lcfa[cidx - 1] * (lfpi + lfpi + cardinal_eps), eps + lfpi + llpf[lidx - 1]);
+  const float E_Est = precise_div(lcfa[cidx + 1] * (lfpi + lfpi + cardinal_eps), eps + lfpi + llpf[lidx + 1]);
 
   // Vertical and horizontal estimations
   const float V_Est = precise_div(S_Grad * N_Est + N_Grad * S_Est, N_Grad + S_Grad);
@@ -175,36 +234,74 @@ __kernel void rcd_step_3(global float *lpf, global float *cfa, global float *rgb
   // G@B and G@R interpolation
   rgb1[idx] = dt_mix(V_Est, H_Est, clipf(VH_Disc));
 }
+#undef RCD_S3_CW
+#undef RCD_S3_CH
+#undef RCD_S3_LW
+#undef RCD_S3_LH
+#undef RCD_S3_VW
+#undef RCD_S3_VH
 
-// Step 4.0: Calculate the square of the P/Q diagonals color difference high pass filter
-__kernel void rcd_step_4_0(global float *cfa, global float *p_diff, global float *q_diff, const int w, const int height, const unsigned int filters)
+// Step 4.0 + 4.1: diagonals color difference high pass filter and local
+// discrimination strength, tiled on the raw CFA in local memory so the
+// p_diff/q_diff planes are not materialised in global memory.
+// Local layout (floats): cfa 24x41, p_diff 18x18, q_diff 18x18.
+#define RCD_S41_CW 41
+#define RCD_S41_CH 24
+#define RCD_S41_PW 18
+#define RCD_S41_PH 18
+
+__kernel void rcd_step_4_1(global float *cfa, global float *PQ_dir, const int w, const int height, const unsigned int filters, local float *tile)
 {
-  const int row = 3 + get_global_id(1);
-  const int col = 3 + 2 * get_global_id(0);
-  if((col > w - 4) || (row > height - 4)) return;
-  const int idx = mad24(row, w, col);
-  const int idx2 = _half_idx(row, col, w);
-  const int w2 = 2 * w;
-  const int w3 = 3 * w;
+  local float *lcfa = tile;
+  local float *lp = lcfa + RCD_S41_CW * RCD_S41_CH;
+  local float *lq = lp + RCD_S41_PW * RCD_S41_PH;
 
-  p_diff[idx2] = fsquare((cfa[idx - w3 - 3] - cfa[idx - w - 1] - cfa[idx + w + 1] + cfa[idx + w3 + 3]) - 3.0f * (cfa[idx - w2 - 2] + cfa[idx + w2 + 2]) + 6.0f * cfa[idx]);
-  q_diff[idx2] = fsquare((cfa[idx - w3 + 3] - cfa[idx - w + 1] - cfa[idx + w - 1] + cfa[idx + w3 - 3]) - 3.0f * (cfa[idx - w2 + 2] + cfa[idx + w2 - 2]) + 6.0f * cfa[idx]);
+  const int lx = get_local_id(0);
+  const int ly = get_local_id(1);
+  const int lid = mad24(ly, 16, lx);
+  const int j0 = get_group_id(0) * 16;
+  const int r0 = get_group_id(1) * 16;
+  const int c0 = 2 * j0 - 4;
+
+  for(int t = lid; t < RCD_S41_CW * RCD_S41_CH; t += 256)
+  {
+    const int ry = t / RCD_S41_CW;
+    const int rx = t - ry * RCD_S41_CW;
+    const int gy = clamp(r0 - 4 + ry, 0, height - 1);
+    const int gx = clamp(c0 + rx, 0, w - 1);
+    lcfa[t] = cfa[mad24(gy, w, gx)];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  for(int t = lid; t < RCD_S41_PW * RCD_S41_PH; t += 256)
+  {
+    const int er = t / RCD_S41_PW;
+    const int ec = t - er * RCD_S41_PW;
+    const int idx = (er + 3) * RCD_S41_CW + 2 * ec + 3;
+    const int w2 = 2 * RCD_S41_CW;
+    const int w3 = 3 * RCD_S41_CW;
+    lp[t] = fsquare((lcfa[idx - w3 - 3] - lcfa[idx - RCD_S41_CW - 1] - lcfa[idx + RCD_S41_CW + 1] + lcfa[idx + w3 + 3]) - 3.0f * (lcfa[idx - w2 - 2] + lcfa[idx + w2 + 2]) + 6.0f * lcfa[idx]);
+    lq[t] = fsquare((lcfa[idx - w3 + 3] - lcfa[idx - RCD_S41_CW + 1] - lcfa[idx + RCD_S41_CW - 1] + lcfa[idx + w3 - 3]) - 3.0f * (lcfa[idx - w2 + 2] + lcfa[idx + w2 - 2]) + 6.0f * lcfa[idx]);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const int j = get_global_id(0);
+  const int row = get_global_id(1);
+  const int hw = (w + 1) / 2;
+  if(row >= 4 && row <= height - 5 && j >= 1 && j <= hw - 3)
+  {
+    const int p = FC(row, 0, filters) & 1;
+    const int jm = lx + p;
+    const int j0l = lx + 1;
+    const float P_Stat = fmax(epssq, lp[ly * RCD_S41_PW + jm] + lp[(ly + 1) * RCD_S41_PW + j0l] + lp[(ly + 2) * RCD_S41_PW + jm + 1]);
+    const float Q_Stat = fmax(epssq, lq[ly * RCD_S41_PW + jm + 1] + lq[(ly + 1) * RCD_S41_PW + j0l] + lq[(ly + 2) * RCD_S41_PW + jm]);
+    PQ_dir[mad24(row, hw, j)] = precise_div(P_Stat, P_Stat + Q_Stat);
+  }
 }
-
-// Step 4.1: Calculate P/Q diagonals local discrimination strength
-__kernel void rcd_step_4_1(global float *PQ_dir, global float *p_diff, global float *q_diff, const int w, const int height, const unsigned int filters)
-{
-  const int row = 2 + get_global_id(1);
-  const int col = 2 + (FC(row, 0, filters) & 1) + 2 *get_global_id(0);
-  if(row < 4 || (col > w - 5) || (row > height - 5)) return;
-  const int idx2 = _half_idx(row, col, w);
-  const int idx3 = _half_idx(row - 1, col - 1, w);
-  const int idx4 = _half_idx(row + 1, col - 1, w);
-
-  const float P_Stat = fmax(epssq, p_diff[idx3]     + p_diff[idx2] + p_diff[idx4 + 1]);
-  const float Q_Stat = fmax(epssq, q_diff[idx3 + 1] + q_diff[idx2] + q_diff[idx4]);
-  PQ_dir[idx2] = precise_div(P_Stat, P_Stat + Q_Stat);
-}
+#undef RCD_S41_CW
+#undef RCD_S41_CH
+#undef RCD_S41_PW
+#undef RCD_S41_PH
 
 // Step 4.2: Populate the red and blue channels at blue and red CFA positions
 __kernel void rcd_step_4_2(global float *PQ_dir, global float *rgb0, global float *rgb1, global float *rgb2, const int w, const int height, const unsigned int filters)
@@ -304,6 +401,65 @@ __kernel void rcd_step_4_3(global float *VH_dir, global float *rgb0, global floa
 
 #undef eps
 #undef epssq
+
+// Some demosaicers only consume a narrow border from PPG; interpolate the
+// three outermost photosites over a compact index of border pixels instead
+// of launching one work item per image pixel that mostly returns at once.
+__kernel void border_interpolate_rcd(read_only image2d_t in, write_only image2d_t out, const int width, const int height, const unsigned int filters)
+{
+  const int t = get_global_id(0);
+  const int count = 6 * width + 6 * (height - 6);
+  if(t >= count) return;
+
+  int x, y;
+  if(t < 3 * width)
+  {
+    y = t / width;
+    x = t - y * width;
+  }
+  else if(t < 6 * width)
+  {
+    const int u = t - 3 * width;
+    y = height - 3 + u / width;
+    x = u % width;
+  }
+  else
+  {
+    const int u = t - 6 * width;
+    const int row = u / 6;
+    const int side = u - row * 6;
+    y = 3 + row;
+    x = (side < 3) ? side : width - 3 + (side - 3);
+  }
+
+  float4 o = (float4)(0.0f);
+  float sum[4] = { 0.0f };
+  int countpx[4] = { 0 };
+
+  for(int j = y - 1; j <= y + 1; j++) for(int i = x - 1; i <= x + 1; i++)
+  {
+    if(j >= 0 && i >= 0 && j < height && i < width)
+    {
+      const int f = FC(j, i, filters);
+      sum[f] += Areadsingle(in, i, j);
+      countpx[f]++;
+    }
+  }
+
+  const float v = fmax(0.0f, Areadsingle(in, x, y));
+  o.x = countpx[0] > 0 ? fp32_div(sum[0], (float)countpx[0]) : v;
+  o.y = countpx[1] + countpx[3] > 0 ? fp32_div(sum[1] + sum[3], (float)(countpx[1] + countpx[3])) : v;
+  o.z = countpx[2] > 0 ? fp32_div(sum[2], (float)countpx[2]) : v;
+
+  const int f = FC(y, x, filters);
+
+  if     (f == 0) o.x = v;
+  else if(f == 1) o.y = v;
+  else if(f == 2) o.z = v;
+  else            o.y = v;
+
+  write_imagef(out, (int2)(x, y), fmax(0.0f, o));
+}
 
 __kernel void write_blended_dual(__read_only image2d_t high,
                                  __read_only image2d_t low,
