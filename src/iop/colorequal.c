@@ -180,18 +180,22 @@ typedef struct dt_iop_colorequal_data_t
 typedef struct dt_iop_colorequal_global_data_t
 {
   int ce_init_covariance;
-  int ce_finish_covariance;
   int ce_prepare_prefilter;
-  int ce_apply_prefilter;
-  int ce_prepare_correlations;
-  int ce_finish_correlations;
+  int ce_prepare_guide_terms;
   int ce_final_guide;
   int ce_apply_guided;
+  int ce_apply_guided_write_output;
   int ce_sample_input;
   int ce_process_data;
+  int ce_process_data_prefilter;
   int ce_write_output;
   int ce_write_visual;
   int ce_draw_weight;
+  int ce_blur_1c;
+  int ce_blur_2c;
+  int ce_blur_4c;
+  int ce_blur_1c_2x2;
+  int ce_blur_2c_2x2;
 } dt_iop_colorequal_global_data_t;
 
 
@@ -321,36 +325,44 @@ void init_global(dt_iop_module_so_t *self)
   self->data = gd;
 
   gd->ce_init_covariance = dt_opencl_create_kernel(program, "init_covariance");
-  gd->ce_finish_covariance = dt_opencl_create_kernel(program, "finish_covariance");
   gd->ce_prepare_prefilter = dt_opencl_create_kernel(program, "prepare_prefilter");
-  gd->ce_apply_prefilter = dt_opencl_create_kernel(program, "apply_prefilter");
-  gd->ce_prepare_correlations = dt_opencl_create_kernel(program, "prepare_correlations");
-  gd->ce_finish_correlations = dt_opencl_create_kernel(program, "finish_correlations");
+  gd->ce_prepare_guide_terms = dt_opencl_create_kernel(program, "prepare_guide_terms");
   gd->ce_final_guide = dt_opencl_create_kernel(program, "final_guide");
   gd->ce_apply_guided = dt_opencl_create_kernel(program, "apply_guided");
+  gd->ce_apply_guided_write_output = dt_opencl_create_kernel(program, "apply_guided_write_output");
   gd->ce_sample_input = dt_opencl_create_kernel(program, "sample_input");
   gd->ce_process_data = dt_opencl_create_kernel(program, "process_data");
+  gd->ce_process_data_prefilter = dt_opencl_create_kernel(program, "process_data_prefilter");
   gd->ce_write_output = dt_opencl_create_kernel(program, "write_output");
   gd->ce_write_visual = dt_opencl_create_kernel(program, "write_visual");
   gd->ce_draw_weight = dt_opencl_create_kernel(program, "draw_weight");
+  gd->ce_blur_1c = dt_opencl_create_kernel(program, "ce_blur_1c");
+  gd->ce_blur_2c = dt_opencl_create_kernel(program, "ce_blur_2c");
+  gd->ce_blur_4c = dt_opencl_create_kernel(program, "ce_blur_4c");
+  gd->ce_blur_1c_2x2 = dt_opencl_create_kernel(program, "ce_blur_1c_2x2");
+  gd->ce_blur_2c_2x2 = dt_opencl_create_kernel(program, "ce_blur_2c_2x2");
 }
 
 void cleanup_global(dt_iop_module_so_t *self)
 {
   const dt_iop_colorequal_global_data_t *gd = self->data;
   dt_opencl_free_kernel(gd->ce_init_covariance);
-  dt_opencl_free_kernel(gd->ce_finish_covariance);
   dt_opencl_free_kernel(gd->ce_prepare_prefilter);
-  dt_opencl_free_kernel(gd->ce_apply_prefilter);
-  dt_opencl_free_kernel(gd->ce_prepare_correlations);
-  dt_opencl_free_kernel(gd->ce_finish_correlations);
+  dt_opencl_free_kernel(gd->ce_prepare_guide_terms);
   dt_opencl_free_kernel(gd->ce_final_guide);
   dt_opencl_free_kernel(gd->ce_apply_guided);
+  dt_opencl_free_kernel(gd->ce_apply_guided_write_output);
   dt_opencl_free_kernel(gd->ce_sample_input);
   dt_opencl_free_kernel(gd->ce_process_data);
+  dt_opencl_free_kernel(gd->ce_process_data_prefilter);
   dt_opencl_free_kernel(gd->ce_write_output);
   dt_opencl_free_kernel(gd->ce_write_visual);
   dt_opencl_free_kernel(gd->ce_draw_weight);
+  dt_opencl_free_kernel(gd->ce_blur_1c);
+  dt_opencl_free_kernel(gd->ce_blur_2c);
+  dt_opencl_free_kernel(gd->ce_blur_4c);
+  dt_opencl_free_kernel(gd->ce_blur_1c_2x2);
+  dt_opencl_free_kernel(gd->ce_blur_2c_2x2);
 
   free(self->data);
   self->data = NULL;
@@ -376,15 +388,18 @@ void tiling_callback(dt_iop_module_t *self,
   const int maxradius = MAX(data->chroma_size, data->param_size);
   tiling->overlap = 16 + maxradius; // safe feathering
 
-  tiling->factor = 4.5f;  // in/out buffers plus mainloop incl gaussian
+  // Mainloop buffers only: pixout (4), UV (2), corrections (2), b_corrections (1),
+  // Lscharr (1) and saturation (1) = 11 floats per pixel, i.e. 44 bytes.
+  tiling->factor = 1.5f;    // fast tiling: working memory / (in + out) = 44 / 32
+  tiling->factor_cl = 5.0f; // untiled check: (in + out + working) / 16 = 76 / 16
   if(data->use_filter)
   {
-    // calculate relative size of downsampled buffers
-    const float sigma = (float)maxradius * MAX(0.5f, roi_in->scale / piece->iscale);
-    const float scaling = _get_scaling(sigma);
-    tiling->factor += scaling == 1.0f
-                      ? 3.0f
-                      : (1.0f + 4.0f / sqrf(scaling));
+    // The per-call scratch pool keeps at most ~28 floats per pixel allocated
+    // (4x4 + 4x2 + 4x1 buffers plus the 4-float pixout). 5.4 * 32 = 173
+    // bytes/pixel gives the fast tiler generous headroom while picking five
+    // tiles with only ~2% row overlap on the 61MP test image.
+    tiling->factor = 5.4f;
+    tiling->factor_cl = 8.0f; // (32 + 28 * 4) / 16 = 7.5, rounded up
   }
 }
 
@@ -1256,35 +1271,216 @@ void process(dt_iop_module_t *self,
 
 #if HAVE_OPENCL
 
+// Per-call scratch pool for the guided-filter buffers. Keeping a small set of
+// cl_mem objects and reusing them avoids allocating ~60 floats/pixel of new
+// device buffers per tile while kernels that read released buffers are still
+// queued, which makes the Adreno driver run out of memory / misbehave in tiled
+// full-resolution runs. All buffers are released when process_cl returns.
+#define CE_POOL_MAX_SLOTS 24
+
+typedef struct dt_colorequal_pool_t
+{
+  cl_mem mem[CE_POOL_MAX_SLOTS];
+  size_t bytes[CE_POOL_MAX_SLOTS];
+  gboolean used[CE_POOL_MAX_SLOTS];
+  int count;
+} dt_colorequal_pool_t;
+
+static cl_mem _pool_acquire(dt_colorequal_pool_t *pool,
+                            const int devid,
+                            const size_t bytes)
+{
+  for(int i = 0; i < pool->count; i++)
+    if(!pool->used[i] && pool->bytes[i] == bytes)
+    {
+      pool->used[i] = TRUE;
+      return pool->mem[i];
+    }
+  if(pool->count >= CE_POOL_MAX_SLOTS) return NULL;
+  cl_mem mem = dt_opencl_alloc_device_buffer(devid, bytes);
+  if(mem == NULL) return NULL;
+  const int i = pool->count++;
+  pool->mem[i] = mem;
+  pool->bytes[i] = bytes;
+  pool->used[i] = TRUE;
+  return mem;
+}
+
+static void _pool_release(dt_colorequal_pool_t *pool,
+                          cl_mem mem)
+{
+  if(pool == NULL || mem == NULL) return;
+  for(int i = 0; i < pool->count; i++)
+    if(pool->mem[i] == mem)
+    {
+      pool->used[i] = FALSE;
+      return;
+    }
+}
+
+static void _pool_destroy(dt_colorequal_pool_t *pool)
+{
+  for(int i = 0; i < pool->count; i++)
+    dt_opencl_release_mem_object(pool->mem[i]);
+  pool->count = 0;
+}
+
 static cl_mem _init_covariance_cl(const int devid,
                                   const dt_iop_colorequal_global_data_t *gd,
                                   const cl_mem UV,
                                   const int width,
-                                  const int height)
+                                  const int height,
+                                  dt_colorequal_pool_t *pool)
 {
-  cl_mem covariance = dt_opencl_alloc_device_buffer(devid, 4 * sizeof(float) * width * height);
+  cl_mem covariance = _pool_acquire(pool, devid, 4 * sizeof(float) * width * height);
   if(covariance == NULL) return NULL;
 
   const cl_int err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_init_covariance, width, height,
                     CLARG(covariance), CLARG(UV), CLARG(width), CLARG(height));
   if(err != CL_SUCCESS)
   {
-    dt_opencl_release_mem_object(covariance);
+    _pool_release(pool, covariance);
     covariance = NULL;
   }
   return covariance;
 }
 
+// Fused FIR Gaussian blur (colorequal.cl: ce_blur_1c/2c/4c), for sigmas small
+// enough that the recursive filter's impulse response fits in local memory.
+// The maximum radii must match the local buffer sizes passed below:
+//   4c: (16 + 2*9)^2 * 16 + (16 + 2*9)*(16+1) * 16 = 27744 bytes
+//   2c: (16 + 2*10)^2 * 8 + (16 + 2*10)*(16+1) * 8 = 15264 bytes
+//   1c: (16 + 2*12)^2 * 4 + (16 + 2*12)*(16+1) * 4 = 9120 bytes
+#define CE_BLUR_TILE 16
+#define CE_BLUR_MAX_RADIUS_1C 12
+#define CE_BLUR_MAX_RADIUS_2C 10
+#define CE_BLUR_MAX_RADIUS_4C 9
+// ce_blur_2c_2x2 uses a 32x32 tile with a 48x48 input window at radius 8:
+// 48*48*8 + 48*32*8 = 30720 bytes of local memory. Larger radii keep the
+// 16x16-tile ce_blur_2c kernel.
+#define CE_BLUR_MAX_RADIUS_2C_2X2 8
+#define CE_BLUR_TAIL_LIMIT 80
+#define CE_BLUR_TAIL_TOLERANCE 1.0e-7
+
+// Choose the smallest FIR radius whose truncated impulse response matches the
+// recursive Gaussian (gaussian.c:_compute_gauss_params, DT_IOP_GAUSSIAN_ZERO)
+// to better than 1e-7. Returns -1 when the needed radius exceeds max_radius
+// (caller then uses the generic recursive blur) and 0 when the blur is the
+// identity to float precision.
+static int _colorequal_blur_radius(const float sigma, const int max_radius)
+{
+  if(!(sigma > 0.0f)) return 0;
+  const double alpha = 1.695 / (double)sigma;
+  const double ema = exp(-alpha);
+  const double ema2 = ema * ema;
+  const double b1 = -2.0 * ema;
+  const double b2 = ema2;
+  const double k = (1.0 - ema) * (1.0 - ema) / (1.0 + (2.0 * alpha * ema) - ema2);
+  const double a0 = k;
+  const double a1 = k * (alpha - 1.0) * ema;
+
+  // impulse response w[d] of the symmetric forward+backward recursive filter
+  double w[CE_BLUR_TAIL_LIMIT];
+  w[0] = a0;
+  w[1] = a1 - b1 * w[0];
+  for(int d = 2; d < CE_BLUR_TAIL_LIMIT; d++)
+    w[d] = -b1 * w[d - 1] - b2 * w[d - 2];
+
+  double tail = 0.0;
+  int radius = -1;
+  for(int d = CE_BLUR_TAIL_LIMIT - 1; d >= 0; d--)
+  {
+    if(d <= max_radius && tail < CE_BLUR_TAIL_TOLERANCE)
+      radius = d;
+    tail += 2.0 * fabs(w[d]);
+  }
+  return radius;
+}
+
+// Blur a device buffer in place, swapping *buf to the blurred result on the
+// fast path. Falls back to the generic recursive Gaussian blur for sigmas not
+// covered by the fused FIR kernels and leaves *buf alone for the identity.
+static cl_int _colorequal_blur_cl(const int devid,
+                                  const dt_iop_colorequal_global_data_t *gd,
+                                  dt_colorequal_pool_t *pool,
+                                  cl_mem *buf,
+                                  const int width,
+                                  const int height,
+                                  const int channels,
+                                  const float sigma)
+{
+  const int max_radius = channels == 4 ? CE_BLUR_MAX_RADIUS_4C
+                       : channels == 2 ? CE_BLUR_MAX_RADIUS_2C
+                                       : CE_BLUR_MAX_RADIUS_1C;
+  const int radius = _colorequal_blur_radius(sigma, max_radius);
+  if(radius < 0)
+    return dt_gaussian_mean_blur_cl(devid, *buf, width, height, channels, sigma);
+  if(radius == 0)
+    return CL_SUCCESS;
+
+  const gboolean tile2x2 = channels == 1
+                         || (channels == 2 && radius <= CE_BLUR_MAX_RADIUS_2C_2X2);
+  const int kernel = channels == 4 ? gd->ce_blur_4c
+                   : channels == 2 ? (tile2x2 ? gd->ce_blur_2c_2x2 : gd->ce_blur_2c)
+                                   : gd->ce_blur_1c_2x2;
+  const size_t bsize = (size_t)width * height * sizeof(float);
+  cl_mem dst = _pool_acquire(pool, devid, channels * bsize);
+  if(dst == NULL) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+
+  // recursive filter coefficients, see gaussian.c:_compute_gauss_params()
+  const float alpha = 1.695f / sigma;
+  const float ema = expf(-alpha);
+  const float ema2 = expf(-2.0f * alpha);
+  const float b1 = -2.0f * ema;
+  const float b2 = ema2;
+  const float a0 = (1.0f - ema) * (1.0f - ema) / (1.0f + (2.0f * alpha * ema) - ema2);
+  const float a1 = a0 * (alpha - 1.0f) * ema;
+
+  const int tile_w = (tile2x2 ? 32 : CE_BLUR_TILE) + 2 * radius;
+  const int hbuf_stride = tile2x2 ? 32 : (CE_BLUR_TILE + 1);
+  const size_t tile_bytes = (size_t)tile_w * tile_w * channels * sizeof(float);
+  const size_t hbuf_bytes = (size_t)tile_w * hbuf_stride * channels * sizeof(float);
+  size_t sizes[2];
+  if(tile2x2)
+  {
+    sizes[0] = (size_t)((width + 31) / 32) * CE_BLUR_TILE;
+    sizes[1] = (size_t)((height + 31) / 32) * CE_BLUR_TILE;
+  }
+  else
+  {
+    sizes[0] = (size_t)((width + CE_BLUR_TILE - 1) / CE_BLUR_TILE) * CE_BLUR_TILE;
+    sizes[1] = (size_t)((height + CE_BLUR_TILE - 1) / CE_BLUR_TILE) * CE_BLUR_TILE;
+  }
+  size_t local[2] = { CE_BLUR_TILE, CE_BLUR_TILE };
+
+  const cl_int err = dt_opencl_enqueue_kernel_2d_local_args(devid, kernel, sizes, local,
+      CLARG(*buf), CLARG(dst),
+      CLARG(width), CLARG(height), CLARG(radius),
+      CLARG(a0), CLARG(a1), CLARG(b1), CLARG(b2),
+      CLLOCAL(tile_bytes), CLLOCAL(hbuf_bytes));
+  if(err != CL_SUCCESS)
+  {
+    _pool_release(pool, dst);
+    return err;
+  }
+  _pool_release(pool, *buf);
+  *buf = dst;
+  return CL_SUCCESS;
+}
+
 static int _prefilter_chromaticity_cl(const int devid,
                                       const dt_iop_colorequal_global_data_t *gd,
-                                      const cl_mem UV,
+                                      dt_colorequal_pool_t *pool,
+                                      cl_mem *UV,
                                       const cl_mem saturation,
                                       const cl_mem weight,
                                       const int width,
                                       const int height,
                                       const float sigma,
                                       const float eps,
-                                      const float sat_shift)
+                                      const float sat_shift,
+                                      cl_mem *a_out,
+                                      cl_mem *b_out)
 {
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
 
@@ -1297,42 +1493,42 @@ static int _prefilter_chromaticity_cl(const int devid,
   const size_t bsize = (size_t) width * height * sizeof(float);
   const size_t ds_bsize = (size_t) ds_width * ds_height * sizeof(float);
 
-  cl_mem ds_UV = UV;
+  cl_mem ds_UV = *UV;
   cl_mem covariance = NULL;
   cl_mem ds_a = NULL;
   cl_mem ds_b = NULL;
   cl_mem a = NULL;
   cl_mem b = NULL;
+  *a_out = NULL;
+  *b_out = NULL;
 
   if(resized)
   {
-    ds_UV = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
+    ds_UV = _pool_acquire(pool, devid, 2 * ds_bsize);
     if(ds_UV == NULL) return err;
 
-    err = dt_interpolate_bilinear_cl(devid, UV, width, height,
+    err = dt_interpolate_bilinear_cl(devid, *UV, width, height,
                                      ds_UV, ds_width, ds_height, 2);
     if(err != CL_SUCCESS) goto error;
   }
 
-  covariance = _init_covariance_cl(devid, gd, ds_UV, ds_width, ds_height);
+  covariance = _init_covariance_cl(devid, gd, ds_UV, ds_width, ds_height, pool);
   if(covariance == NULL)
   {
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     goto error;
   }
 
-  err = dt_gaussian_mean_blur_cl(devid, ds_UV, ds_width, ds_height, 2, gsigma);
+  err = _colorequal_blur_cl(devid, gd, pool, &ds_UV, ds_width, ds_height, 2, gsigma);
+  if(err != CL_SUCCESS) goto error;
+  // when not downsampled the blurred chromaticity replaces the caller's buffer
+  if(!resized) *UV = ds_UV;
+
+  err = _colorequal_blur_cl(devid, gd, pool, &covariance, ds_width, ds_height, 4, gsigma);
   if(err != CL_SUCCESS) goto error;
 
-  err = dt_gaussian_mean_blur_cl(devid, covariance, ds_width, ds_height, 4, gsigma);
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_finish_covariance, ds_width, ds_height,
-          CLARG(covariance), CLARG(ds_UV), CLARG(ds_width), CLARG(ds_height));
-  if(err != CL_SUCCESS) goto error;
-
-  ds_a = dt_opencl_alloc_device_buffer(devid, 4 * ds_bsize);
-  ds_b = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
+  ds_a = _pool_acquire(pool, devid, 4 * ds_bsize);
+  ds_b = _pool_acquire(pool, devid, 2 * ds_bsize);
   if(ds_a == NULL || ds_b == NULL)
   {
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -1344,26 +1540,26 @@ static int _prefilter_chromaticity_cl(const int devid,
           CLARG(ds_width), CLARG(ds_height));
   if(err != CL_SUCCESS) goto error;
 
-  dt_opencl_release_mem_object(covariance);
+  _pool_release(pool, covariance);
   covariance = NULL;
   if(resized)
   {
-    dt_opencl_release_mem_object(ds_UV);
+    _pool_release(pool, ds_UV);
     ds_UV = NULL;
   }
 
-  err = dt_gaussian_mean_blur_cl(devid, ds_a, ds_width, ds_height, 4, gsigma);
+  err = _colorequal_blur_cl(devid, gd, pool, &ds_a, ds_width, ds_height, 4, gsigma);
   if(err != CL_SUCCESS) goto error;
 
-  err = dt_gaussian_mean_blur_cl(devid, ds_b, ds_width, ds_height, 2, gsigma);
+  err = _colorequal_blur_cl(devid, gd, pool, &ds_b, ds_width, ds_height, 2, gsigma);
   if(err != CL_SUCCESS) goto error;
 
   a = ds_a;
   b = ds_b;
   if(resized)
   {
-    a = dt_opencl_alloc_device_buffer(devid, 4 * bsize);
-    b = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
+    a = _pool_acquire(pool, devid, 4 * bsize);
+    b = _pool_acquire(pool, devid, 2 * bsize);
     if(a == NULL || b == NULL)
     {
       err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -1378,46 +1574,43 @@ static int _prefilter_chromaticity_cl(const int devid,
                                      b, width, height, 2);
     if(err != CL_SUCCESS) goto error;
 
-    dt_opencl_release_mem_object(ds_a);
+    _pool_release(pool, ds_a);
     ds_a = NULL;
-    dt_opencl_release_mem_object(ds_b);
+    _pool_release(pool, ds_b);
     ds_b = NULL;
   }
 
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_apply_prefilter, width, height,
-          CLARG(UV), CLARG(saturation), CLARG(a), CLARG(b), CLARG(weight),
-          CLARG(sat_shift), CLARG(width), CLARG(height));
+  (void)saturation;
+  (void)weight;
+  (void)sat_shift;
+  *a_out = a;
+  *b_out = b;
+  return CL_SUCCESS;
 
 error:
-  if(resized)
-  {
-    dt_opencl_release_mem_object(a);
-    dt_opencl_release_mem_object(b);
-    dt_opencl_release_mem_object(ds_UV);
-  }
-  dt_opencl_release_mem_object(covariance);
-  dt_opencl_release_mem_object(ds_a);
-  dt_opencl_release_mem_object(ds_b);
   return err;
 }
 
 static int _guide_with_chromaticity_cl(const int devid,
-                                      const dt_iop_colorequal_global_data_t *gd,
-                                      const cl_mem UV,
-                                      const cl_mem corrections,
-                                      const cl_mem saturation,
-                                      const cl_mem b_corrections,
-                                      const cl_mem scharr,
-                                      const cl_mem weight,
-                                      const int width,
-                                      const int height,
-                                      const float sigma,
-                                      const float eps,
-                                      const float bright_shift,
-                                      const float sat_shift)
+                                       const dt_iop_colorequal_global_data_t *gd,
+                                       dt_colorequal_pool_t *pool,
+                                       cl_mem *UV,
+                                       cl_mem *corrections,
+                                       const cl_mem saturation,
+                                       cl_mem *b_corrections,
+                                       const cl_mem scharr,
+                                       const cl_mem weight,
+                                       const int width,
+                                       const int height,
+                                       const float sigma,
+                                       const float eps,
+                                       const float bright_shift,
+                                       const float sat_shift,
+                                       cl_mem *a_out,
+                                       cl_mem *b_out)
 {
   const float scaling = _get_scaling(sigma);
-  const float gsigma =  MAX(0.2f, sigma / scaling);
+  const float gsigma = MAX(0.2f, sigma / scaling);
   const int ds_height = height / scaling;
   const int ds_width = width / scaling;
   const gboolean resized = width != ds_width || height != ds_height;
@@ -1426,139 +1619,137 @@ static int _guide_with_chromaticity_cl(const int devid,
   const size_t ds_bsize = (size_t) ds_width * ds_height * sizeof(float);
 
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem ds_UV = UV;
-  cl_mem ds_corrections = corrections;
-  cl_mem ds_b_corrections = b_corrections;
+  cl_mem ds_UV = *UV;
+  cl_mem ds_corrections = *corrections;
+  cl_mem ds_b_corrections = *b_corrections;
   cl_mem covariance = NULL;
   cl_mem correlations = NULL;
-  cl_mem ds_a = NULL;
   cl_mem ds_b = NULL;
   cl_mem a = NULL;
   cl_mem b = NULL;
+  *a_out = NULL;
+  *b_out = NULL;
 
   if(resized)
   {
-    ds_UV = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
-    ds_corrections = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
-    ds_b_corrections = dt_opencl_alloc_device_buffer(devid, ds_bsize);
+    ds_UV = _pool_acquire(pool, devid, 2 * ds_bsize);
+    ds_corrections = _pool_acquire(pool, devid, 2 * ds_bsize);
+    ds_b_corrections = _pool_acquire(pool, devid, ds_bsize);
     if(ds_UV == NULL || ds_corrections == NULL || ds_b_corrections == NULL) goto error;
 
-    err = dt_interpolate_bilinear_cl(devid, UV, width, height,
+    err = dt_interpolate_bilinear_cl(devid, *UV, width, height,
                                      ds_UV, ds_width, ds_height, 2);
     if(err != CL_SUCCESS) goto error;
 
-    err = dt_interpolate_bilinear_cl(devid, corrections, width, height,
+    err = dt_interpolate_bilinear_cl(devid, *corrections, width, height,
                                      ds_corrections, ds_width, ds_height, 2);
     if(err != CL_SUCCESS) goto error;
 
-    err = dt_interpolate_bilinear_cl(devid, b_corrections, width, height,
+    err = dt_interpolate_bilinear_cl(devid, *b_corrections, width, height,
                                      ds_b_corrections, ds_width, ds_height, 1);
     if(err != CL_SUCCESS) goto error;
   }
 
-  covariance = _init_covariance_cl(devid, gd, ds_UV, ds_width, ds_height);
-  correlations = dt_opencl_alloc_device_buffer(devid, 4 * ds_bsize);
+  covariance = _pool_acquire(pool, devid, 4 * ds_bsize);
+  correlations = _pool_acquire(pool, devid, 4 * ds_bsize);
   if(covariance == NULL || correlations == NULL)
   {
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     goto error;
   }
 
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_prepare_correlations, ds_width, ds_height,
-          CLARG(ds_corrections), CLARG(ds_b_corrections), CLARG(ds_UV), CLARG(correlations),
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_prepare_guide_terms, ds_width, ds_height,
+          CLARG(ds_UV), CLARG(ds_corrections), CLARG(ds_b_corrections),
+          CLARG(covariance), CLARG(correlations),
           CLARG(ds_width), CLARG(ds_height));
   if(err != CL_SUCCESS) goto error;
 
-  err = dt_gaussian_mean_blur_cl(devid, ds_UV, ds_width, ds_height, 2, gsigma);
+  err = _colorequal_blur_cl(devid, gd, pool, &ds_UV, ds_width, ds_height, 2, gsigma);
   if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, covariance, ds_width, ds_height, 4, gsigma);
+  if(!resized) *UV = ds_UV;
+  err = _colorequal_blur_cl(devid, gd, pool, &covariance, ds_width, ds_height, 4, gsigma);
   if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, ds_corrections, ds_width, ds_height, 2, gsigma);
+  err = _colorequal_blur_cl(devid, gd, pool, &ds_corrections, ds_width, ds_height, 2, gsigma);
   if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, ds_b_corrections, ds_width, ds_height, 1, 0.1f * gsigma);
+  if(!resized) *corrections = ds_corrections;
+  err = _colorequal_blur_cl(devid, gd, pool, &ds_b_corrections, ds_width, ds_height, 1, 0.1f * gsigma);
   if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, correlations, ds_width, ds_height, 4, gsigma);
+  if(!resized) *b_corrections = ds_b_corrections;
+  err = _colorequal_blur_cl(devid, gd, pool, &correlations, ds_width, ds_height, 4, gsigma);
   if(err != CL_SUCCESS) goto error;
 
-  ds_a = dt_opencl_alloc_device_buffer(devid, 4 * ds_bsize);
-  ds_b = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
-  if(ds_a == NULL || ds_b == NULL)
+  ds_b = _pool_acquire(pool, devid, 2 * ds_bsize);
+  if(ds_b == NULL)
   {
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     goto error;
   }
 
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_finish_correlations, ds_width, ds_height,
-          CLARG(ds_corrections), CLARG(ds_b_corrections), CLARG(ds_UV),
-          CLARG(correlations), CLARG(covariance),
-          CLARG(ds_width), CLARG(ds_height));
-  if(err != CL_SUCCESS) goto error;
-
+  // Finish the residual correlations/covariance and derive a, b. The a
+  // coefficients overwrite the correlations buffer (final_guide loads its
+  // inputs before writing), saving a full 4-channel temporary buffer.
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_final_guide, ds_width, ds_height,
           CLARG(covariance), CLARG(correlations), CLARG(ds_corrections), CLARG(ds_b_corrections),
-          CLARG(ds_UV), CLARG(ds_a), CLARG(ds_b), CLARG(eps),
+          CLARG(ds_UV), CLARG(correlations), CLARG(ds_b), CLARG(eps),
           CLARG(ds_width), CLARG(ds_height));
   if(err != CL_SUCCESS) goto error;
 
   if(resized)
   {
-    dt_opencl_release_mem_object(ds_UV);
+    _pool_release(pool, ds_UV);
     ds_UV = NULL;
-    dt_opencl_release_mem_object(ds_corrections);
+    _pool_release(pool, ds_corrections);
     ds_corrections = NULL;
-    dt_opencl_release_mem_object(ds_b_corrections);
+    _pool_release(pool, ds_b_corrections);
     ds_b_corrections = NULL;
   }
-  dt_opencl_release_mem_object(correlations);
-  correlations = NULL;
-  dt_opencl_release_mem_object(covariance);
+  _pool_release(pool, covariance);
   covariance = NULL;
 
-  err = dt_gaussian_mean_blur_cl(devid, ds_a, ds_width, ds_height, 4, gsigma);
+  err = _colorequal_blur_cl(devid, gd, pool, &correlations, ds_width, ds_height, 4, gsigma);
   if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, ds_b, ds_width, ds_height, 2, gsigma);
+  err = _colorequal_blur_cl(devid, gd, pool, &ds_b, ds_width, ds_height, 2, gsigma);
   if(err != CL_SUCCESS) goto error;
 
-  a = ds_a;
+  a = correlations;
   b = ds_b;
   if(resized)
   {
-    a = dt_opencl_alloc_device_buffer(devid, 4 * bsize);
-    b = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
+    a = _pool_acquire(pool, devid, 4 * bsize);
+    b = _pool_acquire(pool, devid, 2 * bsize);
     if(a == NULL || b == NULL)
     {
       err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
       goto error;
     }
 
-    err = dt_interpolate_bilinear_cl(devid, ds_a, ds_width, ds_height,
+    err = dt_interpolate_bilinear_cl(devid, correlations, ds_width, ds_height,
                                      a, width, height, 4);
     if(err != CL_SUCCESS) goto error;
 
     err = dt_interpolate_bilinear_cl(devid, ds_b, ds_width, ds_height,
                                      b, width, height, 2);
     if(err != CL_SUCCESS) goto error;
+
+    _pool_release(pool, correlations);
+    correlations = NULL;
+    _pool_release(pool, ds_b);
+    ds_b = NULL;
   }
 
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_apply_guided, width, height,
-          CLARG(UV), CLARG(saturation), CLARG(scharr), CLARG(a), CLARG(b),
-          CLARG(corrections), CLARG(b_corrections), CLARG(weight),
-          CLARG(sat_shift), CLARG(bright_shift), CLARG(width), CLARG(height));
+  (void)UV;
+  (void)corrections;
+  (void)b_corrections;
+  (void)saturation;
+  (void)scharr;
+  (void)weight;
+  (void)bright_shift;
+  (void)sat_shift;
+  *a_out = a;
+  *b_out = b;
+  return CL_SUCCESS;
 
 error:
-  if(resized)
-  {
-    dt_opencl_release_mem_object(ds_UV);
-    dt_opencl_release_mem_object(ds_corrections);
-    dt_opencl_release_mem_object(ds_b_corrections);
-    dt_opencl_release_mem_object(a);
-    dt_opencl_release_mem_object(b);
-  }
-  dt_opencl_release_mem_object(correlations);
-  dt_opencl_release_mem_object(covariance);
-  dt_opencl_release_mem_object(ds_a);
-  dt_opencl_release_mem_object(ds_b);
-
   return err;
 }
 
@@ -1579,6 +1770,7 @@ int process_cl(dt_iop_module_t *self,
     return DT_OPENCL_PROCESS_CL;
 
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  dt_colorequal_pool_t pool = { 0 };
 
   const int devid = piece->pipe->devid;
   const int width = roi_out->width;
@@ -1615,12 +1807,12 @@ int process_cl(dt_iop_module_t *self,
   const cl_mem LUT_brightness = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->LUT_brightness);
   const cl_mem weight = dt_opencl_copy_host_to_device_constant(devid, (2 * SATSIZE + 1) * sizeof(float), satweights);
 
-  const cl_mem pixout = dt_opencl_alloc_device_buffer(devid, 4 * bsize);
-  const cl_mem UV = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
-  const cl_mem corrections = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
-  const cl_mem b_corrections = dt_opencl_alloc_device_buffer(devid, bsize);
-  const cl_mem Lscharr = dt_opencl_alloc_device_buffer(devid, bsize);
-  const cl_mem saturation = dt_opencl_alloc_device_buffer(devid, bsize);
+  const cl_mem pixout = _pool_acquire(&pool, devid, 4 * bsize);
+  cl_mem UV = _pool_acquire(&pool, devid, 2 * bsize);
+  cl_mem corrections = _pool_acquire(&pool, devid, 2 * bsize);
+  cl_mem b_corrections = _pool_acquire(&pool, devid, bsize);
+  cl_mem Lscharr = _pool_acquire(&pool, devid, bsize);
+  cl_mem saturation = _pool_acquire(&pool, devid, bsize);
 
   if(input_matrix_cl == NULL || output_matrix_cl == NULL || gamut_LUT == NULL || LUT_saturation == NULL
       || LUT_hue == NULL || LUT_brightness == NULL || weight == NULL
@@ -1633,23 +1825,39 @@ int process_cl(dt_iop_module_t *self,
           CLARG(input_matrix_cl), CLARG(width),  CLARG(height));
   if(err != CL_SUCCESS) goto error;
 
-  err = dt_gaussian_mean_blur_cl(devid, saturation, width, height, 1, sat_sigma);
+  err = _colorequal_blur_cl(devid, gd, &pool, &saturation, width, height, 1, sat_sigma);
   if(err != CL_SUCCESS) goto error;
 
-  // STEP 2 : smoothen UV to avoid discontinuities in hue
+  // STEP 2 : smoothen UV to avoid discontinuities in hue; when the guided
+  // filter is active the prefilter and the UCS/HSB conversion run fused.
+  cl_mem pa = NULL;
+  cl_mem pb = NULL;
   if(guiding && !run_fast)
   {
-    err = _prefilter_chromaticity_cl(devid, gd, UV, saturation, weight, width, height, hue_sigma, d->chroma_feathering, sat_shift);
+    err = _prefilter_chromaticity_cl(devid, gd, &pool, &UV, saturation, weight, width, height,
+                                     hue_sigma, d->chroma_feathering, sat_shift, &pa, &pb);
+    if(err != CL_SUCCESS) goto error;
+
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_process_data_prefilter, width, height,
+                  CLARG(UV), CLARG(saturation), CLARG(Lscharr), CLARG(pa), CLARG(pb), CLARG(weight),
+                  CLARG(LUT_saturation), CLARG(LUT_hue), CLARG(LUT_brightness),
+                  CLARG(corrections), CLARG(b_corrections), CLARG(pixout),
+                  CLARG(sat_shift), CLARG(white), CLARG(gradient_amp), CLARG(guiding),
+                  CLARG(width), CLARG(height));
+    if(err != CL_SUCCESS) goto error;
+    _pool_release(&pool, pa);
+    _pool_release(&pool, pb);
+  }
+  else
+  {
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_process_data, width, height,
+                  CLARG(UV), CLARG(Lscharr), CLARG(saturation),
+                  CLARG(corrections), CLARG(b_corrections), CLARG(pixout),
+                  CLARG(LUT_saturation), CLARG(LUT_hue), CLARG(LUT_brightness),
+                  CLARG(white), CLARG(gradient_amp), CLARG(guiding),
+                  CLARG(width), CLARG(height));
     if(err != CL_SUCCESS) goto error;
   }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_process_data, width, height,
-                CLARG(UV), CLARG(Lscharr), CLARG(saturation),
-                CLARG(corrections), CLARG(b_corrections), CLARG(pixout),
-                CLARG(LUT_saturation), CLARG(LUT_hue), CLARG(LUT_brightness),
-                CLARG(white), CLARG(gradient_amp), CLARG(guiding),
-                CLARG(width),  CLARG(height));
-  if(err != CL_SUCCESS) goto error;
 
   // On the preview pipe, read the original (uncorrected) HSB back from the
   // GPU pixout buffer to populate the shared preview buffer for
@@ -1670,22 +1878,53 @@ int process_cl(dt_iop_module_t *self,
     }
   }
 
+  gboolean output_done = FALSE;
   if(guiding && !run_fast)
   {
-    err = dt_gaussian_mean_blur_cl(devid, Lscharr, width, height, 1, scharr_sigma);
+    err = _colorequal_blur_cl(devid, gd, &pool, &Lscharr, width, height, 1, scharr_sigma);
     if(err != CL_SUCCESS) goto error;
 
-    err = _guide_with_chromaticity_cl(devid, gd, UV, corrections, saturation, b_corrections, Lscharr, weight, width, height, par_sigma, d->param_feathering, bright_shift, sat_shift);
+    cl_mem ga = NULL;
+    cl_mem gb = NULL;
+    err = _guide_with_chromaticity_cl(devid, gd, &pool, &UV, &corrections, saturation,
+                                      &b_corrections, Lscharr, weight, width, height,
+                                      par_sigma, d->param_feathering, bright_shift, sat_shift,
+                                      &ga, &gb);
     if(err != CL_SUCCESS) goto error;
+
+    if(!mask_mode)
+    {
+      // fused apply_guided + write_output: corrections never leave registers
+      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_apply_guided_write_output, width, height,
+            CLARG(dev_out), CLARG(UV), CLARG(saturation), CLARG(Lscharr), CLARG(ga), CLARG(gb),
+            CLARG(corrections), CLARG(weight), CLARG(sat_shift), CLARG(bright_shift),
+            CLARG(pixout), CLARG(output_matrix_cl), CLARG(gamut_LUT), CLARG(white),
+            CLARG(width), CLARG(height));
+      if(err != CL_SUCCESS) goto error;
+      output_done = TRUE;
+    }
+    else
+    {
+      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_apply_guided, width, height,
+            CLARG(UV), CLARG(saturation), CLARG(Lscharr), CLARG(ga), CLARG(gb),
+            CLARG(corrections), CLARG(b_corrections), CLARG(weight),
+            CLARG(sat_shift), CLARG(bright_shift), CLARG(width), CLARG(height));
+      if(err != CL_SUCCESS) goto error;
+    }
+    _pool_release(&pool, ga);
+    _pool_release(&pool, gb);
   }
 
   if(!mask_mode)
   {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_write_output, width, height,
-          CLARG(dev_out), CLARG(pixout),
-          CLARG(corrections), CLARG(b_corrections),
-          CLARG(output_matrix_cl), CLARG(gamut_LUT), CLARG(white),
-          CLARG(width), CLARG(height));
+    if(!output_done)
+    {
+      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_write_output, width, height,
+            CLARG(dev_out), CLARG(pixout),
+            CLARG(corrections), CLARG(b_corrections),
+            CLARG(output_matrix_cl), CLARG(gamut_LUT), CLARG(white),
+            CLARG(width), CLARG(height));
+    }
   }
   else
   {
@@ -1705,6 +1944,11 @@ int process_cl(dt_iop_module_t *self,
   }
 
 error:
+  // Wait once for the queued work before releasing the scratch pool: on
+  // Apple's OpenCL driver the memory of released buffers is not reclaimed
+  // while kernels are still pending, and tiled full-resolution runs would
+  // otherwise pile up several background tiles worth of allocations.
+  dt_opencl_finish(devid);
   dt_opencl_release_mem_object(input_matrix_cl);
   dt_opencl_release_mem_object(output_matrix_cl);
   dt_opencl_release_mem_object(gamut_LUT);
@@ -1712,12 +1956,7 @@ error:
   dt_opencl_release_mem_object(LUT_hue);
   dt_opencl_release_mem_object(LUT_brightness);
   dt_opencl_release_mem_object(weight);
-  dt_opencl_release_mem_object(UV);
-  dt_opencl_release_mem_object(pixout);
-  dt_opencl_release_mem_object(corrections);
-  dt_opencl_release_mem_object(b_corrections);
-  dt_opencl_release_mem_object(Lscharr);
-  dt_opencl_release_mem_object(saturation);
+  _pool_destroy(&pool);
   return err;
 }
 
