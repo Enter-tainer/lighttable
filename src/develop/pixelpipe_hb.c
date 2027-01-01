@@ -23,6 +23,7 @@
 #include "common/iop_order.h"
 #include "common/imagebuf.h"
 #include "control/control.h"
+#include "control/conf.h"
 #include "control/signal.h"
 #include "develop/blend.h"
 #include "develop/format.h"
@@ -67,6 +68,36 @@ static inline gboolean _is_debug_pipe(dt_dev_pixelpipe_t *pipe)
   return (dt_pipe_is_full(pipe) || dt_pipe_is_export(pipe))
       && (dt_atomic_get_int(&pipe->shutdown) == DT_DEV_PIXELPIPE_PROCESSING);
 }
+
+#ifdef HAVE_OPENCL
+/* Can an export pipe keep the OpenCL command queue running from one module to
+   the next instead of calling clFinish after every module?
+
+   Every host-visible consumer of a module's output in this file is a blocking
+   enqueue (CL_TRUE) on the same in-order queue, so it already waits for all
+   earlier kernels:
+     - _copy_image_to_host_err() for cache harvest / blend cache / fallbacks,
+     - _histogram_collect_cl() and _pixelpipe_picker_cl(),
+     - the final backcopy in _dev_pixelpipe_process_rec_and_backcopy().
+   A transition to a CPU module also copies the pending cl_mem input back to the
+   host (blocking) and calls dt_opencl_finish() before using the host buffer.
+   Module-internal sync points (dt_gaussian_free_cl(), the classical tiling
+   helpers, modules calling dt_opencl_finish* themselves) are left untouched:
+   they still drain the queue before they release device buffers they own.
+
+   What is deferred is only the per-module clFinish at the end of the direct-
+   and fast-tiling path. The pipe end in dt_dev_pixelpipe_process() drains
+   explicitly (and before a restart on the CPU), so the queue is idle again when
+   the device lock is dropped or a fresh CPU run starts.
+
+   Opt-in: `--conf opencl_export_async=true` (default off keeps old behaviour).
+   Only DT_DEV_PIXELPIPE_EXPORT pipes are affected; GUI pipes keep their
+   existing asyncmode/profile logic. */
+static inline gboolean _opencl_export_async(const dt_dev_pixelpipe_t *pipe)
+{
+  return dt_pipe_is_export(pipe) && dt_conf_get_bool("opencl_export_async");
+}
+#endif
 
 // forward declarations for mask cache helpers
 static void _clear_piece_mask_caches(dt_dev_pixelpipe_iop_t *piece);
@@ -3232,8 +3263,13 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           pixelpipe_flow &= ~PIXELPIPE_FLOW_BLENDED_ON_CPU;
         }
 
-        /* synchronization point for opencl pipe */
-        if(success_opencl)
+        /* synchronization point for opencl pipe.
+           An export pipe with opencl_export_async keeps the queue running here;
+           the next module's work is enqueued behind this module's kernels in
+           the same in-order queue, and every host-visible read is blocking or
+           explicitly drained at the pipe end / on fallback. All other pipes
+           keep the original per-module clFinish. */
+        if(success_opencl && !_opencl_export_async(pipe))
           success_opencl = dt_opencl_finish_sync_pipe(pipe->devid, pipe->type);
       }
       else if(piece->process_tiling_ready && success_opencl)
@@ -3768,6 +3804,12 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
   // copy back final opencl buffer (if any) to CPU
   if(ret)
   {
+    /* a failed or stopped async export pipe may still have commands in
+       flight: drain the queue before dropping its device buffers. On the
+       normal path the queue is already idle (final backcopy / CPU fallback
+       above used blocking reads or explicit finishes). */
+    if(_opencl_export_async(pipe) && pipe->devid > DT_DEVICE_CPU)
+      dt_opencl_finish(pipe->devid);
     dt_opencl_release_mem_object(*cl_mem_output);
     *cl_mem_output = NULL;
   }
@@ -3926,15 +3968,33 @@ restart:
                   pipe->image.filename, pipe->image.id, avail_mem / DT_MEGA);
   dt_print_mem_usage("before pixelpipe process");
 
+#ifdef HAVE_OPENCL
+  if(pipe->devid > DT_DEVICE_CPU && _opencl_export_async(pipe))
+    dt_print(DT_DEBUG_OPENCL,
+             "[opencl] export pipe runs asynchronous between modules (opencl_export_async)\n");
+#endif
+
   // run pixelpipe recursively and get error status
   const gboolean err = _dev_pixelpipe_process_rec_and_backcopy(pipe, dev, &buf,
                                                                &cl_mem_out, &out_format,
                                                                &roi,
                                                                modules, pieces, pos);
-  // get status summary of opencl queue by checking the eventlist
-  const gboolean oclerr = (pipe->devid > DT_DEVICE_CPU)
-                          ? (dt_opencl_events_flush(pipe->devid, TRUE) != CL_SUCCESS)
-                          : FALSE;
+  /* Get status summary of opencl queue by checking the eventlist.
+     An async export pipe skipped the per-module clFinish: drain the queue here
+     explicitly before checking events, releasing buffers on error or handing
+     the device to the next pipe. On the normal path the final backcopy was a
+     blocking read, so this is a cheap no-op; it is the safety net for early
+     returns (pipe stop / module error) that left work queued. */
+  gboolean oclerr = FALSE;
+  if(pipe->devid > DT_DEVICE_CPU)
+  {
+#ifdef HAVE_OPENCL
+    if(_opencl_export_async(pipe) && !dt_opencl_finish(pipe->devid))
+      oclerr = TRUE;
+#endif
+    if(dt_opencl_events_flush(pipe->devid, TRUE) != CL_SUCCESS)
+      oclerr = TRUE;
+  }
 
   // Check if we had opencl errors, those can come in two ways:
   //   processed pipe->opencl_error checked via 'err'
