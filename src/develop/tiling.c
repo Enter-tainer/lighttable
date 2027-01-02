@@ -1868,6 +1868,14 @@ int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
       const size_t oarea[2]  = { width, out_height };
       err = dt_opencl_enqueue_copy_image(devid, t_out, (cl_mem)cl_out, tsrc, odest, oarea);
       if(err != CL_SUCCESS) goto finish;
+
+      // drain the queue after each tile so per-tile temporary device buffers
+      // released inside process_cl() are reclaimed before the next tile allocates
+      if(!dt_opencl_finish(devid))
+      {
+        err = DT_OPENCL_DEFAULT_ERROR;
+        goto finish;
+      }
     }
     group = last_out;
   }
