@@ -32,6 +32,8 @@
 
 #if defined(__F16C__) && defined(__AVX__)
 #include <immintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #define POPOVER_KEY "dt-presenter-popover"
@@ -777,8 +779,8 @@ static inline uint16_t _half(const float v)
   return (uint16_t)((u >> 13) - ((127 - 15) << 10));
 }
 
-// _half() of each channel k of a row of width pixels times scale[k]: eight
-// at once where the build targets F16C, which rounds alike
+// _half() of each channel k of a row of width pixels times scale[k]: vectorized
+// where the build targets F16C or ARM64 NEON, which round alike
 static void _halves(const float *const p,
                     const float scale[4],
                     uint16_t *const out,
@@ -795,6 +797,16 @@ static void _halves(const float *const p,
     const __m256 v = _mm256_mul_ps(s, _mm256_loadu_ps(p + 4 * x));
     const __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
     _mm_storeu_si128((__m128i *)(out + 4 * x), _mm_and_si128(h, magnitude));
+  }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  const float32x4_t s = vld1q_f32(scale);
+  // keep the same unsigned representation as _half() by clearing -0's sign bit
+  const uint16x4_t magnitude = vdup_n_u16(0x7fff);
+  for(; x < width; x++)
+  {
+    const float32x4_t v = vmulq_f32(s, vld1q_f32(p + 4 * x));
+    const uint16x4_t h = vreinterpret_u16_f16(vcvt_f16_f32(v));
+    vst1_u16(out + 4 * x, vand_u16(h, magnitude));
   }
 #endif
   for(; x < width; x++)
