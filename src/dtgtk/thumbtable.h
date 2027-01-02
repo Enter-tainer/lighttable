@@ -111,6 +111,12 @@ typedef struct dt_thumbtable_t
   // darkroom selection from filmstrip (support for single & double click)
   guint sel_single_cb;
   dt_imgid_t to_selid;
+
+  // touch-friendly double-tap (tolerates finger drift within the same thumbnail)
+  // and long-press multi-select state
+  dt_imgid_t last_tap_id;
+  gint64 last_tap_time;
+  gboolean long_press_handled;
 } dt_thumbtable_t;
 
 dt_thumbtable_t *dt_thumbtable_new();

@@ -1135,6 +1135,39 @@ static gboolean _event_scroll_compressed(gpointer user_data)
  * events; GtkGestureZoom turns the phase field into the begin / update /
  * end signals (and "end" fires on cancel as well), the same wiring the
  * culling/lighttable views use. */
+static void _event_long_press_cb(GtkGestureLongPress *gesture,
+                                 const gdouble x,
+                                 const gdouble y,
+                                 dt_thumbtable_t *table)
+{
+  (void)gesture;
+  const dt_view_type_flags_t cv = dt_view_get_current();
+  if(cv != DT_VIEW_DARKROOM && cv != DT_VIEW_LIGHTTABLE
+     && cv != DT_VIEW_MAP && cv != DT_VIEW_PRINT)
+    return;
+
+  dt_thumbnail_t *hit = _thumb_get_at_pos(table, (int)x, (int)y);
+  if(!hit || !dt_is_valid_imgid(hit->imgid)) return;
+
+  // touch-friendly multi-select: holding a thumbnail toggles its selection
+  // without switching away or collapsing existing selections
+  table->long_press_handled = TRUE;
+  table->last_tap_id = NO_IMGID;
+  table->last_tap_time = 0;
+  if(table->sel_single_cb != 0)
+  {
+    g_source_remove(table->sel_single_cb);
+    table->sel_single_cb = 0;
+  }
+  table->to_selid = NO_IMGID;
+  table->dragging = FALSE;
+  table->drag_thumb = NULL;
+  dt_control_set_mouse_over_id(hit->imgid);
+  dt_selection_toggle(darktable.selection, hit->imgid);
+  const uint32_t nsel = dt_collection_get_selected_count();
+  dt_toast_log(ngettext("%u image selected", "%u images selected", nsel), nsel);
+}
+
 static void _event_pinch(GtkGesture *gesture,
                          const dt_gui_pinch_event_t *e,
                          gpointer user_data)
@@ -1579,21 +1612,17 @@ static void _event_button_press_cb(GtkGestureSingle *gesture,
   dt_set_backthumb_time(0.0);
 
   const guint button = gtk_gesture_single_get_current_button(gesture);
-  dt_imgid_t id = dt_control_get_mouse_over_id();
-  // on hoverless touchscreens, mouse_over_id may be stale or empty until press;
-  // hit-test the pressed coordinates directly in filmstrip mode or when unset
-  if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP || !dt_is_valid_imgid(id))
-  {
-    dt_thumbnail_t *hit = _thumb_get_at_pos(table, (int)x, (int)y);
-    if(hit && dt_is_valid_imgid(hit->imgid))
-    {
-      id = hit->imgid;
-      dt_control_set_mouse_over_id(id);
-    }
-  }
+  // always hit-test pressed coordinates so hoverless touchscreens never act on
+  // a stale mouse_over_id left behind by an earlier tap on a different thumbnail
+  dt_thumbnail_t *hit = _thumb_get_at_pos(table, (int)x, (int)y);
+  dt_imgid_t id = (hit && dt_is_valid_imgid(hit->imgid)) ? hit->imgid : NO_IMGID;
+  dt_control_set_mouse_over_id(id);
+  table->long_press_handled = FALSE;
 
   if(button == GDK_BUTTON_PRIMARY && n_press == 2)
   {
+    table->last_tap_id = NO_IMGID;
+    table->last_tap_time = 0;
     // double-click
     if(dt_is_valid_imgid(id))
     {
@@ -1603,6 +1632,7 @@ static void _event_button_press_cb(GtkGestureSingle *gesture,
         case DT_THUMBTABLE_MODE_ZOOM:
           // Leave GTK to finish propagating the double-click before the view
           // switch tears down this widget hierarchy.
+          dt_selection_select_single(darktable.selection, id);
           dt_ctl_switch_mode_to("darkroom");
           return;
 
@@ -1771,17 +1801,16 @@ static void _event_button_release_cb(GtkGestureSingle *gesture,
   if(!release_event || dt_gdk_event_get_type(release_event) != GDK_BUTTON_RELEASE)
     return;
 
-  dt_set_backthumb_time(0.0);
-  dt_imgid_t id = dt_control_get_mouse_over_id();
-  if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP || !dt_is_valid_imgid(id))
+  if(table->long_press_handled)
   {
-    dt_thumbnail_t *hit = _thumb_get_at_pos(table, (int)x, (int)y);
-    if(hit && dt_is_valid_imgid(hit->imgid))
-    {
-      id = hit->imgid;
-      dt_control_set_mouse_over_id(id);
-    }
+    table->long_press_handled = FALSE;
+    return;
   }
+
+  dt_set_backthumb_time(0.0);
+  dt_thumbnail_t *hit = _thumb_get_at_pos(table, (int)x, (int)y);
+  dt_imgid_t id = (hit && dt_is_valid_imgid(hit->imgid)) ? hit->imgid : NO_IMGID;
+  dt_control_set_mouse_over_id(id);
 
   const GdkModifierType state =
     dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
@@ -1795,10 +1824,12 @@ static void _event_button_release_cb(GtkGestureSingle *gesture,
     if(dt_modifier_is(state, GDK_CONTROL_MASK)
        || dt_modifier_is(state, GDK_MOD2_MASK)) // CMD key on macOS
     {
+      table->last_tap_id = NO_IMGID;
       dt_selection_toggle(darktable.selection, id);
     }
     else if(dt_modifier_is(state, GDK_SHIFT_MASK))
     {
+      table->last_tap_id = NO_IMGID;
       dt_selection_select_range(darktable.selection, id);
     }
     else
@@ -1854,6 +1885,33 @@ static void _event_button_release_cb(GtkGestureSingle *gesture,
            ||
            (table->drag_thumb && !table->drag_thumb->moved))
         {
+          // touch-tolerant double-tap: GTK3's 5px double-click distance rejects
+          // finger double-taps that drift across the thumbnail, so two quick
+          // unmodified taps on the same thumbnail open darkroom directly
+          const gint64 now = g_get_monotonic_time();
+          if(n_press == 1
+             && (table->mode == DT_THUMBTABLE_MODE_FILEMANAGER
+                 || table->mode == DT_THUMBTABLE_MODE_ZOOM)
+             && cv == DT_VIEW_LIGHTTABLE
+             && id == table->last_tap_id
+             && (now - table->last_tap_time) <= 450000)
+          {
+            table->last_tap_id = NO_IMGID;
+            table->last_tap_time = 0;
+            dt_selection_select_single(darktable.selection, id);
+            dt_ctl_switch_mode_to("darkroom");
+            return;
+          }
+          if(n_press == 1)
+          {
+            table->last_tap_id = id;
+            table->last_tap_time = now;
+          }
+          else
+          {
+            table->last_tap_id = NO_IMGID;
+            table->last_tap_time = 0;
+          }
           dt_selection_select_single(darktable.selection, id);
           DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, id);
         }
@@ -2887,6 +2945,14 @@ dt_thumbtable_t *dt_thumbtable_new()
    * on any part of a thumbnail, including its letterboxing padding
    * (see #21826). */
   gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click_gesture), GTK_PHASE_CAPTURE);
+
+  // long-press toggles multi-selection on touchscreens without modifier keys
+  GtkGesture *long_press = gtk_gesture_long_press_new(table->widget);
+  dt_gui_add_controller(table->widget, long_press);
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(long_press), GDK_BUTTON_PRIMARY);
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(long_press), GTK_PHASE_CAPTURE);
+  g_signal_connect(long_press, "pressed", G_CALLBACK(_event_long_press_cb), table);
+  table->last_tap_id = NO_IMGID;
 
   // we register globals signals
   DT_CONTROL_SIGNAL_CONNECT(DT_SIGNAL_COLLECTION_CHANGED,

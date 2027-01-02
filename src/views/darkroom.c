@@ -4741,6 +4741,11 @@ int button_pressed(dt_view_t *self,
     if(handled) return handled;
   }
 
+  static gint64 last_canvas_tap_time = 0;
+  static gint64 last_double_zoom_time = 0;
+  static double last_canvas_tap_x = 0.0;
+  static double last_canvas_tap_y = 0.0;
+
   if(which == GDK_BUTTON_PRIMARY && type == GDK_2BUTTON_PRESS)
   {
     // When masks are being edited, consume the double-click to avoid
@@ -4751,14 +4756,42 @@ int button_pressed(dt_view_t *self,
     if(dev->form_visible) return 1;
     if(dt_conf_get_bool("darkroom/ui/double_click_zoom"))
     {
-      dt_dev_zoom_move(&dev->full, DT_ZOOM_1, 0.0f, -2, x, y,
-                       !dt_modifier_is(state, GDK_CONTROL_MASK));
+      const gint64 now = g_get_monotonic_time();
+      last_canvas_tap_time = 0;
+      if(now - last_double_zoom_time > 100000)
+      {
+        last_double_zoom_time = now;
+        dt_dev_zoom_move(&dev->full, DT_ZOOM_1, 0.0f, -2, x, y,
+                         !dt_modifier_is(state, GDK_CONTROL_MASK));
+      }
       return 1;
     }
     return 0;
   }
   if(which == GDK_BUTTON_PRIMARY)
   {
+    if(type == GDK_BUTTON_PRESS
+       && !dev->form_visible
+       && dt_conf_get_bool("darkroom/ui/double_click_zoom"))
+    {
+      // touch-tolerant double-tap zoom: allow up to 36 DPI px finger drift
+      // between two taps within 400 ms
+      const gint64 now = g_get_monotonic_time();
+      const double max_dist = DT_PIXEL_APPLY_DPI(36.0);
+      if(last_canvas_tap_time > 0
+         && (now - last_canvas_tap_time) <= 400000
+         && hypot(x - last_canvas_tap_x, y - last_canvas_tap_y) <= max_dist)
+      {
+        last_canvas_tap_time = 0;
+        last_double_zoom_time = now;
+        dt_dev_zoom_move(&dev->full, DT_ZOOM_1, 0.0f, -2, x, y,
+                         !dt_modifier_is(state, GDK_CONTROL_MASK));
+        return 1;
+      }
+      last_canvas_tap_time = now;
+      last_canvas_tap_x = x;
+      last_canvas_tap_y = y;
+    }
     dt_control_change_cursor("pointer");
     return 1;
   }
