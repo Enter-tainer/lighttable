@@ -646,7 +646,7 @@ typedef struct dt_iop_spektrafilm_global_data_t
   int kernel_print_expose, kernel_print_develop, kernel_scan;
   int kernel_crop_out, kernel_scan_usm, kernel_glare_gen;
   int kernel_scatter_combine, kernel_halation_apply;
-  int kernel_gauss_row_4c, kernel_gauss_col_4c;
+  int kernel_gauss_row_4c, kernel_gauss_col_4c, kernel_gauss_2d_4c, kernel_gauss_2d_4c_accum;
   int kernel_yvv_row_4c, kernel_yvv_col_4c, kernel_yvv_col_4c_accum, kernel_gauss_col_4c_accum;
   int kernel_wide_rows, kernel_wide_down, kernel_wide_block, kernel_wide_up, kernel_wide_up_accum;
   int kernel_diffusion_accum, kernel_diffusion_mix;
@@ -733,6 +733,8 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_wide_up_accum = dt_opencl_create_kernel(program, "spektrafilm_wide_up_accum");
   gd->kernel_gauss_row_4c = dt_opencl_create_kernel(program, "spektrafilm_gauss_row_4c");
   gd->kernel_gauss_col_4c = dt_opencl_create_kernel(program, "spektrafilm_gauss_col_4c");
+  gd->kernel_gauss_2d_4c = dt_opencl_create_kernel(program, "spektrafilm_gauss_2d_4c");
+  gd->kernel_gauss_2d_4c_accum = dt_opencl_create_kernel(program, "spektrafilm_gauss_2d_4c_accum");
   gd->kernel_halation_apply = dt_opencl_create_kernel(program, "spektrafilm_halation_apply");
   gd->kernel_diffusion_accum = dt_opencl_create_kernel(program, "spektrafilm_diffusion_accum");
   gd->kernel_diffusion_mix = dt_opencl_create_kernel(program, "spektrafilm_diffusion_mix");
@@ -770,6 +772,8 @@ void cleanup_global(dt_iop_module_so_t *self)
     dt_opencl_free_kernel(gd->kernel_wide_up_accum);
     dt_opencl_free_kernel(gd->kernel_gauss_row_4c);
     dt_opencl_free_kernel(gd->kernel_gauss_col_4c);
+    dt_opencl_free_kernel(gd->kernel_gauss_2d_4c);
+    dt_opencl_free_kernel(gd->kernel_gauss_2d_4c_accum);
     dt_opencl_free_kernel(gd->kernel_halation_apply);
     dt_opencl_free_kernel(gd->kernel_diffusion_accum);
     dt_opencl_free_kernel(gd->kernel_diffusion_mix);
@@ -2995,13 +2999,13 @@ static cl_int _sf_yvv_blur_cl(const int devid,
                                                CLARG(w), CLARG(h), CLARG(B), CLARG(B2),
                                                CLARG(B3), CLLOCAL(tile_bytes));
     if(e == CL_SUCCESS && acc && pass == passes - 1)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_yvv_col_4c_accum, w, 1,
+      e = dt_opencl_enqueue_kernel_1d_args(devid, gd->kernel_yvv_col_4c_accum, w,
                                            CLARG(tmp), CLARG(acc), CLARG(w),
                                            CLARG(h), CLARG(B), CLARG(B2), CLARG(B3),
                                            CLARG(wt[0]), CLARG(wt[1]), CLARG(wt[2]),
                                            CLARG(reset));
     else if(e == CL_SUCCESS)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, kcol, w, 1, CLARG(tmp), CLARG(dst),
+      e = dt_opencl_enqueue_kernel_1d_args(devid, kcol, w, CLARG(tmp), CLARG(dst),
                                            CLARG(w), CLARG(h), CLARG(B), CLARG(B2),
                                            CLARG(B3));
     /* a wide sigma runs as many cascaded passes; waiting on each one keeps
@@ -3010,6 +3014,116 @@ static cl_int _sf_yvv_blur_cl(const int devid,
     if(e == CL_SUCCESS && passes > 1 && !dt_opencl_finish(devid))
       e = DT_OPENCL_DEFAULT_ERROR;
   }
+  return e;
+}
+
+/* Fused 2D local-memory FIR blur parameters: match spektrafilm.cl SF_BLUR_TILE.
+   At radius 9: (16 + 18)^2 * 16 + (16 + 18) * 17 * 16 = 27744 bytes, fitting
+   comfortably inside 32 KB local memory devices (e.g. Adreno 830). */
+#define SF_CL_BLUR_TILE 16
+#define SF_CL_BLUR_MAX_RADIUS_2D 9
+
+static gboolean _sf_can_use_gauss_2d_cl(const int devid,
+                                        const int kr,
+                                        size_t *tile_bytes_out,
+                                        size_t *hbuf_bytes_out)
+{
+  if(kr > SF_CL_BLUR_MAX_RADIUS_2D) return FALSE;
+  const dt_opencl_device_t *dev = &darktable.opencl->dev[devid];
+  if(dev->workgroup_size < SF_CL_BLUR_TILE * SF_CL_BLUR_TILE) return FALSE;
+  const int tile_w = SF_CL_BLUR_TILE + 2 * kr;
+  const size_t tile_bytes = (size_t)tile_w * tile_w * 4 * sizeof(float);
+  const size_t hbuf_bytes = (size_t)tile_w * (SF_CL_BLUR_TILE + 1) * 4 * sizeof(float);
+  if(tile_bytes + hbuf_bytes > dev->local_size) return FALSE;
+  *tile_bytes_out = tile_bytes;
+  *hbuf_bytes_out = hbuf_bytes;
+  return TRUE;
+}
+
+/* Dispatch a direct separable FIR blur using non-blocking constant weights.
+   Uses the fused single-kernel 2D local-memory path whenever radius fits and
+   dst != src; otherwise falls back to the 2-pass row+col kernels through tmp. */
+static cl_int _sf_gauss_fir4_cl(const int devid,
+                                dt_iop_spektrafilm_global_data_t *gd,
+                                cl_mem src,
+                                cl_mem dst,
+                                cl_mem tmp,
+                                const int w,
+                                const int h,
+                                float *kw,
+                                const int kr)
+{
+  cl_mem kw_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4 * (2 * kr + 1), kw);
+  if(!kw_cl) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+
+  cl_int e = CL_SUCCESS;
+  size_t tile_bytes = 0, hbuf_bytes = 0;
+  if(src != dst && _sf_can_use_gauss_2d_cl(devid, kr, &tile_bytes, &hbuf_bytes))
+  {
+    const size_t sizes[2] = {
+      (size_t)((w + SF_CL_BLUR_TILE - 1) / SF_CL_BLUR_TILE) * SF_CL_BLUR_TILE,
+      (size_t)((h + SF_CL_BLUR_TILE - 1) / SF_CL_BLUR_TILE) * SF_CL_BLUR_TILE
+    };
+    const size_t local[2] = { SF_CL_BLUR_TILE, SF_CL_BLUR_TILE };
+    e = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_gauss_2d_4c, sizes, local,
+                                               CLARG(src), CLARG(dst), CLARG(w), CLARG(h),
+                                               CLARG(kw_cl), CLARG(kr),
+                                               CLLOCAL(tile_bytes), CLLOCAL(hbuf_bytes));
+  }
+  else
+  {
+    e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h, CLARG(src),
+                                         CLARG(tmp), CLARG(w), CLARG(h), CLARG(kw_cl), CLARG(kr));
+    if(e == CL_SUCCESS)
+      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c, w, h, CLARG(tmp),
+                                           CLARG(dst), CLARG(w), CLARG(h), CLARG(kw_cl), CLARG(kr));
+  }
+  dt_opencl_release_mem_object(kw_cl);
+  return e;
+}
+
+static cl_int _sf_gauss_fir4_accum_cl(const int devid,
+                                      dt_iop_spektrafilm_global_data_t *gd,
+                                      cl_mem src,
+                                      cl_mem acc,
+                                      cl_mem tmp,
+                                      const int w,
+                                      const int h,
+                                      float *kw,
+                                      const int kr,
+                                      const float wt[3],
+                                      const int reset)
+{
+  cl_mem kw_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4 * (2 * kr + 1), kw);
+  if(!kw_cl) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+
+  cl_int e = CL_SUCCESS;
+  size_t tile_bytes = 0, hbuf_bytes = 0;
+  if(src != acc && _sf_can_use_gauss_2d_cl(devid, kr, &tile_bytes, &hbuf_bytes))
+  {
+    const size_t sizes[2] = {
+      (size_t)((w + SF_CL_BLUR_TILE - 1) / SF_CL_BLUR_TILE) * SF_CL_BLUR_TILE,
+      (size_t)((h + SF_CL_BLUR_TILE - 1) / SF_CL_BLUR_TILE) * SF_CL_BLUR_TILE
+    };
+    const size_t local[2] = { SF_CL_BLUR_TILE, SF_CL_BLUR_TILE };
+    e = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_gauss_2d_4c_accum, sizes, local,
+                                               CLARG(src), CLARG(acc), CLARG(w), CLARG(h),
+                                               CLARG(kw_cl), CLARG(kr),
+                                               CLARG(wt[0]), CLARG(wt[1]), CLARG(wt[2]),
+                                               CLARG(reset),
+                                               CLLOCAL(tile_bytes), CLLOCAL(hbuf_bytes));
+  }
+  else
+  {
+    e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h, CLARG(src),
+                                         CLARG(tmp), CLARG(w), CLARG(h), CLARG(kw_cl), CLARG(kr));
+    if(e == CL_SUCCESS)
+      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c_accum, w, h,
+                                           CLARG(tmp), CLARG(acc), CLARG(w), CLARG(h),
+                                           CLARG(kw_cl), CLARG(kr), CLARG(wt[0]),
+                                           CLARG(wt[1]), CLARG(wt[2]), CLARG(reset));
+  }
+  dt_opencl_release_mem_object(kw_cl);
   return e;
 }
 
@@ -3047,47 +3161,53 @@ static cl_int _sf_blur_wide_cl(const int devid,
       = one_kernel ? NULL : dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * lw * h);
   cl_mem low = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * lw * lh);
   cl_mem lowtmp = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * lw * lh);
-  cl_mem inv_cl = dt_opencl_alloc_device_buffer(devid, sizeof(float) * (k + 1));
-  cl_mem kw_cl = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * (2 * kr + 1));
+  cl_mem inv_cl = NULL;
   cl_int e = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  if(inv && (rows || one_kernel) && low && lowtmp && inv_cl && kw_cl)
+  if(inv && (rows || one_kernel) && low && lowtmp)
   {
     sf_wide_blur_inv_table(k, inv);
+    inv_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * (k + 1), inv);
+  }
+  if(inv_cl)
+  {
     const float inv2k = 1.0f / (float)(2 * k);
-    e = dt_opencl_write_buffer_to_device(devid, inv, inv_cl, 0, sizeof(float) * (k + 1), TRUE);
-    if(e == CL_SUCCESS)
-      e = dt_opencl_write_buffer_to_device(devid, kw, kw_cl, 0, sizeof(float) * 4 * (2 * kr + 1),
-                                           TRUE);
-    if(e == CL_SUCCESS && one_kernel)
+    e = CL_SUCCESS;
+    if(one_kernel)
       e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_block, lw, lh, CLARG(src),
                                            CLARG(low), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
                                            CLARG(lh), CLARG(ox), CLARG(oy), CLARG(inv_cl));
-    if(e == CL_SUCCESS && !one_kernel)
+    else
+    {
       e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_rows, lw, h, CLARG(src),
                                            CLARG(rows), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
                                            CLARG(ox));
-    if(e == CL_SUCCESS && !one_kernel)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_down, lw, lh, CLARG(rows),
-                                           CLARG(low), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
-                                           CLARG(lh), CLARG(ox), CLARG(oy), CLARG(inv_cl));
+      if(e == CL_SUCCESS)
+        e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_down, lw, lh, CLARG(rows),
+                                             CLARG(low), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
+                                             CLARG(lh), CLARG(ox), CLARG(oy), CLARG(inv_cl));
+    }
     /* exact kernel at the reduced sigma: the twin of sf_blur_plane3() on the
-       CPU, rows then columns */
+       CPU, fused 2D when small enough or rows then columns */
+    cl_mem low_blurred = low;
     if(e == CL_SUCCESS)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, lw, lh, CLARG(low),
-                                           CLARG(lowtmp), CLARG(lw), CLARG(lh), CLARG(kw_cl),
-                                           CLARG(kr));
-    if(e == CL_SUCCESS)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c, lw, lh, CLARG(lowtmp),
-                                           CLARG(low), CLARG(lw), CLARG(lh), CLARG(kw_cl),
-                                           CLARG(kr));
+    {
+      size_t tile_bytes = 0, hbuf_bytes = 0;
+      if(_sf_can_use_gauss_2d_cl(devid, kr, &tile_bytes, &hbuf_bytes))
+      {
+        e = _sf_gauss_fir4_cl(devid, gd, low, lowtmp, lowtmp, lw, lh, kw, kr);
+        low_blurred = lowtmp;
+      }
+      else
+        e = _sf_gauss_fir4_cl(devid, gd, low, low, lowtmp, lw, lh, kw, kr);
+    }
     if(e == CL_SUCCESS && acc)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_up_accum, w, h, CLARG(low),
+      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_up_accum, w, h, CLARG(low_blurred),
                                            CLARG(acc), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
                                            CLARG(lh), CLARG(ox), CLARG(oy), CLARG(inv2k),
                                            CLARG(wt[0]), CLARG(wt[1]), CLARG(wt[2]),
                                            CLARG(reset));
     else if(e == CL_SUCCESS)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_up, w, h, CLARG(low),
+      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_up, w, h, CLARG(low_blurred),
                                            CLARG(dst), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
                                            CLARG(lh), CLARG(ox), CLARG(oy), CLARG(inv2k));
   }
@@ -3096,24 +3216,22 @@ static cl_int _sf_blur_wide_cl(const int devid,
   if(low) dt_opencl_release_mem_object(low);
   if(lowtmp) dt_opencl_release_mem_object(lowtmp);
   if(inv_cl) dt_opencl_release_mem_object(inv_cl);
-  if(kw_cl) dt_opencl_release_mem_object(kw_cl);
   return e;
 }
 
 /* Blurs the color channels of `src` with one sigma each and adds the result
    to `acc` with the channel weights `wt`, or stores it there with `reset`.
-   The sigmas have to agree on _sf_blur_rounds(). `tmp` is float4 scratch and
-   `gauss_w` takes the taps. `blur` is a second float4 scratch that only a
-   sigma past SF_GAUSS_MAX_IIR_SIGMA needs, for its cascade, and may be NULL
-   below that. The last column pass accumulates, so the blurred image is
-   never written out and read back. */
+   The sigmas have to agree on _sf_blur_rounds(). `tmp` is float4 scratch.
+   `blur` is a second float4 scratch that only a sigma past
+   SF_GAUSS_MAX_IIR_SIGMA needs, for its cascade, and may be NULL below that.
+   The last column pass accumulates, so the blurred image is never written out
+   and read back. */
 static cl_int _sf_blur_accum_cl(const int devid,
                                 dt_iop_spektrafilm_global_data_t *gd,
                                 cl_mem src,
                                 cl_mem acc,
                                 cl_mem blur,
                                 cl_mem tmp,
-                                cl_mem gauss_w,
                                 const int w,
                                 const int h,
                                 const float sigma[3],
@@ -3127,18 +3245,7 @@ static cl_int _sf_blur_accum_cl(const int devid,
     return _sf_yvv_blur_cl(devid, gd, src, blur, tmp, w, h, sigma, acc, wt, reset);
   float kw[4 * (2 * SF_GAUSS_MAX_RADIUS + 1)];
   const int kr = _sf_gauss_kernel4(sigma, kw);
-  cl_int e = dt_opencl_write_buffer_to_device(devid, kw, gauss_w, 0,
-                                              sizeof(float) * 4 * (2 * kr + 1), TRUE);
-  if(e == CL_SUCCESS)
-    e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h, CLARG(src),
-                                         CLARG(tmp), CLARG(w), CLARG(h), CLARG(gauss_w),
-                                         CLARG(kr));
-  if(e == CL_SUCCESS)
-    e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c_accum, w, h,
-                                         CLARG(tmp), CLARG(acc), CLARG(w), CLARG(h),
-                                         CLARG(gauss_w), CLARG(kr), CLARG(wt[0]),
-                                         CLARG(wt[1]), CLARG(wt[2]), CLARG(reset));
-  return e;
+  return _sf_gauss_fir4_accum_cl(devid, gd, src, acc, tmp, w, h, kw, kr, wt, reset);
 }
 
 /* The scatter stage's blur: _sf_blur_accum_cl() for channels that may
@@ -3150,7 +3257,6 @@ static cl_int _sf_scatter_blur_cl(const int devid,
                                   cl_mem acc,
                                   cl_mem blur,
                                   cl_mem tmp,
-                                  cl_mem gauss_w,
                                   const int w,
                                   const int h,
                                   const float sigma[3],
@@ -3170,7 +3276,7 @@ static cl_int _sf_scatter_blur_cl(const int devid,
       sg[i] = member ? sigma[i] : sigma[c];
       wt[i] = member ? weight : 0.0f;
     }
-    e = _sf_blur_accum_cl(devid, gd, src, acc, blur, tmp, gauss_w, w, h, sg, wt, reset);
+    e = _sf_blur_accum_cl(devid, gd, src, acc, blur, tmp, w, h, sg, wt, reset);
     reset = 0;
   }
   return e;
@@ -3186,7 +3292,6 @@ static cl_int _sf_blur_term_cl(const int devid,
                                cl_mem src,
                                cl_mem acc,
                                cl_mem tmp,
-                               cl_mem gauss_w,
                                const int w,
                                const int h,
                                const int roi_x,
@@ -3196,7 +3301,7 @@ static cl_int _sf_blur_term_cl(const int devid,
                                const int reset)
 {
   if(sigma < SF_WIDE_BLUR_EFFECT_SIGMA)
-    return _sf_blur_accum_cl(devid, gd, src, acc, NULL, tmp, gauss_w, w, h,
+    return _sf_blur_accum_cl(devid, gd, src, acc, NULL, tmp, w, h,
                              (const float[3]){ sigma, sigma, sigma }, wt, reset);
   return _sf_blur_wide_cl(devid, gd, src, NULL, w, h, roi_x, roi_y, sigma, acc, wt, reset);
 }
@@ -3401,71 +3506,55 @@ int process_cl(dt_iop_module_t *self,
      buffer a blur might be called on in place, so the row pass never aliases
      its own input. */
   cl_mem gtmp4 = buf[3];
-  /* kernel weights (2*SF_GAUSS_MAX_RADIUS+1 taps, built host-side by
-     dt_gaussian_kernel_1d and rewritten before each blur dispatch below) */
-  cl_mem gauss_w
-      = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * (2 * SF_GAUSS_MAX_RADIUS + 1));
-  if(!plane || !tmpa || !acc || !gtmp4 || !gauss_w)
+  if(!plane || !tmpa || !acc || !gtmp4)
   {
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     goto cleanup;
   }
-/* Direct (exact) separable Gaussian blur: builds the exact kernel
-   host-side (the same dt_gaussian_kernel_1d() the CPU path convolves with),
-   uploads it, then dispatches a row pass of `src` into a dedicated scratch
-   buffer followed by a col pass into `dst` -- safe even when dst==src
-   (in-place), since the row pass fully consumes src into scratch before the
-   col pass writes dst. No sigma-correction factor: unlike a recursive/IIR
-   approximation, a direct truncated kernel has no sigma-dependent error to
-   correct for in the first place. */
+/* Direct (exact) separable Gaussian blur: builds the exact kernel host-side
+   (the same dt_gaussian_kernel_1d() the CPU path convolves with), uploads
+   weights as non-blocking read-only constant memory, and dispatches either a
+   single fused 2D local-memory pass or row+col passes. For in-place blurs
+   (SF_GAUSS_BLUR4), writes into gtmp4 and swaps the two buffer handles when
+   the fused 2D path applies, avoiding both global scratch traffic and copies. */
 #define SF_GAUSS_BLUR4_OP(src, dst, _sg, label) do { \
     if(err == CL_SUCCESS) \
     { \
       float _kw[4 * (2 * SF_GAUSS_MAX_RADIUS + 1)]; \
       const int _kr = _sf_gauss_kernel4((const float[3]){ (_sg), (_sg), (_sg) }, _kw); \
-      err = dt_opencl_write_buffer_to_device(devid, _kw, gauss_w, 0, \
-                                             sizeof(float) * 4 * (2 * _kr + 1), TRUE); \
-      if(err == CL_SUCCESS) \
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h, \
-                                               CLARG(src), CLARG(gtmp4), CLARG(w), CLARG(h), \
-                                               CLARG(gauss_w), CLARG(_kr)); \
-      if(err == CL_SUCCESS) \
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c, w, h, \
-                                               CLARG(gtmp4), CLARG(dst), CLARG(w), CLARG(h), \
-                                               CLARG(gauss_w), CLARG(_kr)); \
+      err = _sf_gauss_fir4_cl(devid, gd, (src), (dst), gtmp4, w, h, _kw, _kr); \
     } \
     SF_CL_STEP(label); \
   } while(0)
-#define SF_GAUSS_BLUR4(buf, _sg, label) SF_GAUSS_BLUR4_OP(buf, buf, _sg, label)
-/* Same as SF_GAUSS_BLUR4, but above SF_GAUSS_EXACT_MAX_SIGMA falls back to
-   the shared Young-van Vliet recursion (_sf_yvv_blur_cl above)
-   instead of the exact row/col kernels: for callers with no downstream
-   dependency on the exact kernel's shape (unlike grain's SF_GAUSS_BLUR4
-   above, which stays on the exact path unconditionally -- the recursive
-   approximation's ~18% effective-width error would make grain the wrong
-   size relative to upstream's own exact-shape Gaussian), this recovers most
-   of the O(radius) cost the exact kernel pays at large sigma. */
-#define SF_GAUSS_BLUR4_FAST(buf, _sg, label) do { \
+#define SF_GAUSS_BLUR4(target, _sg, label) do { \
+    if(err == CL_SUCCESS) \
+    { \
+      float _kw[4 * (2 * SF_GAUSS_MAX_RADIUS + 1)]; \
+      const int _kr = _sf_gauss_kernel4((const float[3]){ (_sg), (_sg), (_sg) }, _kw); \
+      size_t _tb = 0, _hb = 0; \
+      if((target) != gtmp4 && _sf_can_use_gauss_2d_cl(devid, _kr, &_tb, &_hb)) \
+      { \
+        err = _sf_gauss_fir4_cl(devid, gd, (target), gtmp4, gtmp4, w, h, _kw, _kr); \
+        if(err == CL_SUCCESS) \
+        { \
+          cl_mem _sw = (target); \
+          (target) = gtmp4; \
+          gtmp4 = _sw; \
+        } \
+      } \
+      else \
+        err = _sf_gauss_fir4_cl(devid, gd, (target), (target), gtmp4, w, h, _kw, _kr); \
+    } \
+    SF_CL_STEP(label); \
+  } while(0)
+#define SF_GAUSS_BLUR4_FAST(target, _sg, label) do { \
     if(err == CL_SUCCESS) \
     { \
       if((_sg) >= SF_GAUSS_EXACT_MAX_SIGMA) \
-        err = _sf_yvv_blur_cl(devid, gd, (buf), (buf), gtmp4, w, h, \
+        err = _sf_yvv_blur_cl(devid, gd, (target), (target), gtmp4, w, h, \
                               (const float[3]){ (_sg), (_sg), (_sg) }, NULL, NULL, 0); \
       else \
-      { \
-        float _kw[4 * (2 * SF_GAUSS_MAX_RADIUS + 1)]; \
-        const int _kr = _sf_gauss_kernel4((const float[3]){ (_sg), (_sg), (_sg) }, _kw); \
-        err = dt_opencl_write_buffer_to_device(devid, _kw, gauss_w, 0, \
-                                               sizeof(float) * 4 * (2 * _kr + 1), TRUE); \
-        if(err == CL_SUCCESS) \
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h, \
-                                                 CLARG(buf), CLARG(gtmp4), CLARG(w), CLARG(h), \
-                                                 CLARG(gauss_w), CLARG(_kr)); \
-        if(err == CL_SUCCESS) \
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c, w, h, \
-                                                 CLARG(gtmp4), CLARG(buf), CLARG(w), CLARG(h), \
-                                                 CLARG(gauss_w), CLARG(_kr)); \
-      } \
+        SF_GAUSS_BLUR4(target, _sg, label); \
     } \
     SF_CL_STEP(label); \
   } while(0)
@@ -3508,7 +3597,7 @@ int process_cl(dt_iop_module_t *self,
       {
         const float sigma
             = (float)((double)plan.sigma_um[j] * dsc / fmax((double)pixel_um, 1e-3));
-        err = _sf_blur_term_cl(devid, gd, plane, acc, gtmp4, gauss_w, w, h,
+        err = _sf_blur_term_cl(devid, gd, plane, acc, gtmp4, w, h,
                                roi_in->x, roi_in->y, sigma,
                                (const float[3]){ plan.wr[j], plan.wg[j], plan.wb[j] }, j == 0);
         if(err != CL_SUCCESS) break;
@@ -3583,14 +3672,14 @@ int process_cl(dt_iop_module_t *self,
         for(int c = 0; c < 3; c++)
           sigma[c] = fmaxf((float)(rat[g3]
                                    * (cl_sc_tail[c] * (double)sscl / (double)pixel_um)), 1e-6f);
-        err = _sf_scatter_blur_cl(devid, gd, plane, acc, tmpa, gtmp4, gauss_w, w, h, sigma,
+        err = _sf_scatter_blur_cl(devid, gd, plane, acc, tmpa, gtmp4, w, h, sigma,
                                   (float)amp[g3], g3 == 0);
         SF_CL_STEP("scatter tail accum");
       }
       /* the core into tmpa. CPU: fmaxf((float)(sc_core[c] * scl / pixel_um), 1e-6f) */
       for(int c = 0; c < 3; c++)
         sigma[c] = fmaxf((float)(cl_sc_core[c] * (double)sscl / (double)pixel_um), 1e-6f);
-      err = _sf_scatter_blur_cl(devid, gd, plane, tmpa, NULL, gtmp4, gauss_w, w, h, sigma,
+      err = _sf_scatter_blur_cl(devid, gd, plane, tmpa, NULL, gtmp4, w, h, sigma,
                                 1.0f, 1);
       SF_CL_STEP("scatter core blur");
       /* CPU: sf_halation() rounds the sim's double w_s[] to float once and
@@ -3630,7 +3719,7 @@ int process_cl(dt_iop_module_t *self,
         const float sk = fmaxf((float)((cl_hal_sigma_um * (double)hscl
                                         / (double)pixel_um) * sqrt((double)k)), 1e-6f);
         const float wk = dec[k - 1];
-        err = _sf_blur_term_cl(devid, gd, plane, acc, gtmp4, gauss_w, w, h,
+        err = _sf_blur_term_cl(devid, gd, plane, acc, gtmp4, w, h,
                                roi_in->x, roi_in->y, sk, (const float[3]){ wk, wk, wk }, k == 1);
         SF_CL_STEP("halation bounce accum");
       }
@@ -3694,7 +3783,7 @@ int process_cl(dt_iop_module_t *self,
           err = _sf_blur_wide_cl(devid, gd, acc, NULL, w, h, roi_in->x, roi_in->y, sig[g3], tmpa,
                                  wt, reset);
         else if(sig[g3] >= SF_GAUSS_MIN_SIGMA)
-          err = _sf_blur_accum_cl(devid, gd, acc, tmpa, NULL, gtmp4, gauss_w, w, h,
+          err = _sf_blur_accum_cl(devid, gd, acc, tmpa, NULL, gtmp4, w, h,
                                   (const float[3]){ sig[g3], sig[g3], sig[g3] }, wt, reset);
         else
           err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_diffusion_accum, w, h,
@@ -3832,18 +3921,8 @@ int process_cl(dt_iop_module_t *self,
                                                  CLARG(reset));
           continue;
         }
-        const float one = 1.0f;
-        err = dt_opencl_write_buffer_to_device(devid, kw, gauss_w, 0,
-                                               sizeof(float) * 4 * (2 * kr + 1), TRUE);
-        if(err == CL_SUCCESS)
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h,
-                                                 CLARG(tmpa), CLARG(gtmp4), CLARG(w), CLARG(h),
-                                                 CLARG(gauss_w), CLARG(kr));
-        if(err == CL_SUCCESS)
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c_accum, w, h,
-                                                 CLARG(gtmp4), CLARG(acc), CLARG(w), CLARG(h),
-                                                 CLARG(gauss_w), CLARG(kr), CLARG(one),
-                                                 CLARG(one), CLARG(one), CLARG(reset));
+        const float ones[3] = { 1.0f, 1.0f, 1.0f };
+        err = _sf_gauss_fir4_accum_cl(devid, gd, tmpa, acc, gtmp4, w, h, kw, kr, ones, reset);
       }
       if(err == CL_SUCCESS)
         err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_finalize, w, h,
@@ -3920,7 +3999,7 @@ int process_cl(dt_iop_module_t *self,
     {
       const float sigma
           = (float)((double)pplan.sigma_um[j] * pdsc / fmax((double)pixel_um, 1e-3));
-      err = _sf_blur_term_cl(devid, gd, tmpa, acc, gtmp4, gauss_w, w, h,
+      err = _sf_blur_term_cl(devid, gd, tmpa, acc, gtmp4, w, h,
                              roi_in->x, roi_in->y, sigma,
                              (const float[3]){ pplan.wr[j], pplan.wg[j], pplan.wb[j] },
                              j == 0);
@@ -4028,7 +4107,6 @@ int process_cl(dt_iop_module_t *self,
 
 cleanup:
   for(int i = 0; i < 4; i++) dt_opencl_release_mem_object(buf[i]);
-  dt_opencl_release_mem_object(gauss_w);
   return err;
 }
 #endif /* HAVE_OPENCL */

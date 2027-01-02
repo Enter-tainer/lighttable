@@ -1028,13 +1028,9 @@ __kernel void spektrafilm_yvv_col_4c(__global const float4 *src, __global float4
                                      const int w, const int h, const float4 B, const float4 B2,
                                      const float4 B3)
 {
-  /* One work-item per line. The launch asks for a second global dimension of
-     1, but dt_opencl_enqueue_kernel_2d_args rounds every dimension up to the
-     device's preferred multiple, so this is entered by a whole row of items
-     per line -- all of which would otherwise run the same serial recursion
-     over the same addresses and race. Only item 0 may proceed. */
+  /* One work-item per column, launched as a 1D kernel over w columns. */
   const int col = get_global_id(0);
-  if(col >= w || get_global_id(1) != 0) return;
+  if(col >= w) return;
   float4 w1 = src[col], w2 = w1, w3 = w1;
   for(int i = 0; i < h; i++)
   {
@@ -1061,7 +1057,7 @@ __kernel void spektrafilm_yvv_col_4c_accum(__global float4 *buf,
                                            const int reset)
 {
   const int col = get_global_id(0);
-  if(col >= w || get_global_id(1) != 0) return;
+  if(col >= w) return;
   float4 w1 = buf[col], w2 = w1, w3 = w1;
   for(int i = 0; i < h; i++)
   {
@@ -1113,7 +1109,7 @@ __kernel void spektrafilm_wide_rows(__global const float4 *in, __global float4 *
 __kernel void spektrafilm_wide_down(__global const float4 *rows, __global float4 *low,
                                     const int w, const int h, const int k,
                                     const int lw, const int lh, const int ox, const int oy,
-                                    __global const float *inv)
+                                    __constant const float *inv)
 {
   const int X = get_global_id(0), Y = get_global_id(1);
   if(X >= lw || Y >= lh) return;
@@ -1127,7 +1123,7 @@ __kernel void spektrafilm_wide_down(__global const float4 *rows, __global float4
 __kernel void spektrafilm_wide_block(__global const float4 *in, __global float4 *low,
                                      const int w, const int h, const int k,
                                      const int lw, const int lh, const int ox, const int oy,
-                                     __global const float *inv)
+                                     __constant const float *inv)
 {
   const int X = get_global_id(0), Y = get_global_id(1);
   if(X >= lw || Y >= lh) return;
@@ -1196,9 +1192,107 @@ __kernel void spektrafilm_wide_up_accum(__global const float4 *low, __global flo
   acc[i] = (float4)(fma(wr, b.x, a.x), fma(wg, b.y, a.y), fma(wb, b.z, a.z), b.w);
 }
 
+#define SF_BLUR_TILE 16
+
+/* Fused 2D separable Gaussian FIR blur in local memory for small radii
+   (radius <= 9 fits in 27744 bytes of local memory for a 16x16 tile).
+   Evaluates the exact same fma() order as spektrafilm_gauss_row_4c followed by
+   spektrafilm_gauss_col_4c without writing or reading an intermediate global
+   buffer. dst must not alias src. */
+__kernel void spektrafilm_gauss_2d_4c(__global const float4 *src, __global float4 *dst,
+                                      const int w, const int h,
+                                      __constant const float4 *weights, const int radius,
+                                      __local float4 *tile, __local float4 *hbuf)
+{
+  const int lx = get_local_id(0);
+  const int ly = get_local_id(1);
+  const int tid = mad24(ly, SF_BLUR_TILE, lx);
+  const int tile_w = SF_BLUR_TILE + 2 * radius;
+  const int x0 = (int)get_group_id(0) * SF_BLUR_TILE - radius;
+  const int y0 = (int)get_group_id(1) * SF_BLUR_TILE - radius;
+
+  for(int i = tid; i < tile_w * tile_w; i += SF_BLUR_TILE * SF_BLUR_TILE)
+  {
+    const int tx = i % tile_w;
+    const int ty = i / tile_w;
+    const int px = clamp(x0 + tx, 0, w - 1);
+    const int py = clamp(y0 + ty, 0, h - 1);
+    tile[i] = src[(size_t)py * w + px];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  for(int r = ly; r < tile_w; r += SF_BLUR_TILE)
+  {
+    const int base = r * tile_w + radius + lx;
+    float4 acc = (float4)(0.0f);
+    for(int k = -radius; k <= radius; k++)
+      acc = fma(weights[k + radius], tile[base + k], acc);
+    hbuf[r * (SF_BLUR_TILE + 1) + lx] = acc;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const int ox = (int)get_group_id(0) * SF_BLUR_TILE + lx;
+  const int oy = (int)get_group_id(1) * SF_BLUR_TILE + ly;
+  if(ox >= w || oy >= h) return;
+
+  const int col_base = (ly + radius) * (SF_BLUR_TILE + 1) + lx;
+  float4 b = (float4)(0.0f);
+  for(int k = -radius; k <= radius; k++)
+    b = fma(weights[k + radius], hbuf[col_base + k * (SF_BLUR_TILE + 1)], b);
+  dst[(size_t)oy * w + ox] = b;
+}
+
+/* Fused 2D separable Gaussian FIR blur with weighted accumulation into acc. */
+__kernel void spektrafilm_gauss_2d_4c_accum(__global const float4 *src, __global float4 *acc,
+                                            const int w, const int h,
+                                            __constant const float4 *weights, const int radius,
+                                            const float wr, const float wg, const float wb,
+                                            const int reset,
+                                            __local float4 *tile, __local float4 *hbuf)
+{
+  const int lx = get_local_id(0);
+  const int ly = get_local_id(1);
+  const int tid = mad24(ly, SF_BLUR_TILE, lx);
+  const int tile_w = SF_BLUR_TILE + 2 * radius;
+  const int x0 = (int)get_group_id(0) * SF_BLUR_TILE - radius;
+  const int y0 = (int)get_group_id(1) * SF_BLUR_TILE - radius;
+
+  for(int i = tid; i < tile_w * tile_w; i += SF_BLUR_TILE * SF_BLUR_TILE)
+  {
+    const int tx = i % tile_w;
+    const int ty = i / tile_w;
+    const int px = clamp(x0 + tx, 0, w - 1);
+    const int py = clamp(y0 + ty, 0, h - 1);
+    tile[i] = src[(size_t)py * w + px];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  for(int r = ly; r < tile_w; r += SF_BLUR_TILE)
+  {
+    const int base = r * tile_w + radius + lx;
+    float4 hacc = (float4)(0.0f);
+    for(int k = -radius; k <= radius; k++)
+      hacc = fma(weights[k + radius], tile[base + k], hacc);
+    hbuf[r * (SF_BLUR_TILE + 1) + lx] = hacc;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const int ox = (int)get_group_id(0) * SF_BLUR_TILE + lx;
+  const int oy = (int)get_group_id(1) * SF_BLUR_TILE + ly;
+  if(ox >= w || oy >= h) return;
+
+  const int col_base = (ly + radius) * (SF_BLUR_TILE + 1) + lx;
+  float4 b = (float4)(0.0f);
+  for(int k = -radius; k <= radius; k++)
+    b = fma(weights[k + radius], hbuf[col_base + k * (SF_BLUR_TILE + 1)], b);
+  const size_t i = (size_t)oy * w + ox;
+  const float4 a = reset ? (float4)(0.f, 0.f, 0.f, 0.f) : acc[i];
+  acc[i] = (float4)(fma(wr, b.x, a.x), fma(wg, b.y, a.y), fma(wb, b.z, a.z), b.w);
+}
+
 __kernel void spektrafilm_gauss_row_4c(__global const float4 *src, __global float4 *dst,
                                        const int w, const int h,
-                                       __global const float4 *weights, const int radius)
+                                       __constant const float4 *weights, const int radius)
 {
   const int x = get_global_id(0), y = get_global_id(1);
   if(x >= w || y >= h) return;
@@ -1214,7 +1308,7 @@ __kernel void spektrafilm_gauss_row_4c(__global const float4 *src, __global floa
 
 __kernel void spektrafilm_gauss_col_4c(__global const float4 *src, __global float4 *dst,
                                        const int w, const int h,
-                                       __global const float4 *weights, const int radius)
+                                       __constant const float4 *weights, const int radius)
 {
   const int x = get_global_id(0), y = get_global_id(1);
   if(x >= w || y >= h) return;
@@ -1232,7 +1326,7 @@ __kernel void spektrafilm_gauss_col_4c(__global const float4 *src, __global floa
    storing the blurred value in between */
 __kernel void spektrafilm_gauss_col_4c_accum(__global const float4 *src, __global float4 *acc,
                                              const int w, const int h,
-                                             __global const float4 *weights, const int radius,
+                                             __constant const float4 *weights, const int radius,
                                              const float wr, const float wg, const float wb,
                                              const int reset)
 {
