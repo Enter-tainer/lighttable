@@ -1579,7 +1579,18 @@ static void _event_button_press_cb(GtkGestureSingle *gesture,
   dt_set_backthumb_time(0.0);
 
   const guint button = gtk_gesture_single_get_current_button(gesture);
-  const dt_imgid_t id = dt_control_get_mouse_over_id();
+  dt_imgid_t id = dt_control_get_mouse_over_id();
+  // on hoverless touchscreens, mouse_over_id may be stale or empty until press;
+  // hit-test the pressed coordinates directly in filmstrip mode or when unset
+  if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP || !dt_is_valid_imgid(id))
+  {
+    dt_thumbnail_t *hit = _thumb_get_at_pos(table, (int)x, (int)y);
+    if(hit && dt_is_valid_imgid(hit->imgid))
+    {
+      id = hit->imgid;
+      dt_control_set_mouse_over_id(id);
+    }
+  }
 
   if(button == GDK_BUTTON_PRIMARY && n_press == 2)
   {
@@ -1609,7 +1620,8 @@ static void _event_button_press_cb(GtkGestureSingle *gesture,
             dt_selection_deselect(darktable.selection,
                                   darktable.develop->image_storage.id);
             dt_selection_select(darktable.selection, id);
-            DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, id);
+            if(id != darktable.develop->image_storage.id)
+              DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, id);
             return;
           }
         default:
@@ -1760,7 +1772,16 @@ static void _event_button_release_cb(GtkGestureSingle *gesture,
     return;
 
   dt_set_backthumb_time(0.0);
-  const dt_imgid_t id = dt_control_get_mouse_over_id();
+  dt_imgid_t id = dt_control_get_mouse_over_id();
+  if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP || !dt_is_valid_imgid(id))
+  {
+    dt_thumbnail_t *hit = _thumb_get_at_pos(table, (int)x, (int)y);
+    if(hit && dt_is_valid_imgid(hit->imgid))
+    {
+      id = hit->imgid;
+      dt_control_set_mouse_over_id(id);
+    }
+  }
 
   const GdkModifierType state =
     dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
@@ -1785,11 +1806,26 @@ static void _event_button_release_cb(GtkGestureSingle *gesture,
       if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP
          && cv == DT_VIEW_DARKROOM)
       {
-        // if there is more than one selected image then we have at least
-        // one picture selected not counting the currently edited one.
-        // delay the single selection to ensure that if we double-click we
-        // do not unselect all the pictures.
-        if(table->sel_single_cb == 0)
+        if(dt_conf_get_bool("filmstrip/ui/single_click_switch"))
+        {
+          if(table->sel_single_cb != 0)
+          {
+            g_source_remove(table->sel_single_cb);
+            table->sel_single_cb = 0;
+          }
+          if(table->to_selid == -1)
+          {
+            table->to_selid = NO_IMGID;
+          }
+          else
+          {
+            table->to_selid = NO_IMGID;
+            dt_selection_select_single(darktable.selection, id);
+            if(id != darktable.develop->image_storage.id)
+              DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, id);
+          }
+        }
+        else if(table->sel_single_cb == 0)
         {
           // button released event must be skip
           if(table->to_selid == -1)
