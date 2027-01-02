@@ -3603,7 +3603,7 @@ static void _area_handle_motion(dt_iop_module_t *self,
   dt_iop_gui_leave_critical_section(self);
 
   if(changed && !g->drag_update_idle)
-    g->drag_update_idle = g_idle_add(_area_drag_commit_idle, self);
+    g->drag_update_idle = g_timeout_add(40, _area_drag_commit_idle, self);
 
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }

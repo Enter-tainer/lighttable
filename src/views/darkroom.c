@@ -4633,7 +4633,7 @@ int button_pressed(dt_view_t *self,
         dt_boundingbox_t sbox;
         dt_color_picker_transform_box(dev, 2, sample->box, sbox, TRUE);
 
-        const float handle_px = 6.0f;
+        const float handle_px = DT_PIXEL_APPLY_DPI(16.0f);
         const float hx = handle_px / (procw * zoom_scale);
         const float hy = handle_px / (proch * zoom_scale);
 
@@ -4749,6 +4749,12 @@ int button_pressed(dt_view_t *self,
     // already return 1 for 2BUTTON_PRESS when form_visible is set;
     // this is a belt-and-suspenders check for edge cases.
     if(dev->form_visible) return 1;
+    if(dt_conf_get_bool("darkroom/ui/double_click_zoom"))
+    {
+      dt_dev_zoom_move(&dev->full, DT_ZOOM_1, 0.0f, -2, x, y,
+                       !dt_modifier_is(state, GDK_CONTROL_MASK));
+      return 1;
+    }
     return 0;
   }
   if(which == GDK_BUTTON_PRIMARY)

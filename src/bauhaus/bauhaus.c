@@ -63,9 +63,11 @@ typedef struct dt_bauhaus_slider_data_t
   int is_dragging : 1;  // indicates is mouse is dragging slider
   int is_changed : 1;   // indicates new data
   int drag_passthrough : 1; // drag initiated via passthrough from another widget
+  unsigned int drag_axis : 2; // 0 = undecided, 1 = slider (horizontal), 2 = sidebar scroll (vertical)
   guint timeout_handle; // used to store id of timeout routine
   float drag_start_x;   // widget-relative X where current drag started
   float drag_start_pos; // normalized slider pos when current drag started
+  double scroll_last_y; // root Y used for vertical sidebar scroll handoff
   float (*curve)(float, dt_bauhaus_curve_t); // callback function
 } dt_bauhaus_slider_data_t;
 
@@ -4179,8 +4181,10 @@ static void _widget_button_press(GtkGestureSingle *gesture,
     dt_bauhaus_slider_data_t *d = &w->slider;
     d->is_dragging = -1;
     d->drag_passthrough = passthrough_from_histogram ? 1 : 0;
+    d->drag_axis = passthrough_from_histogram ? 1 : 0;
     d->drag_start_x = (float)x;
     d->drag_start_pos = d->pos;
+    d->scroll_last_y = NAN;
     bh->mouse_x = x;
   }
 
@@ -4204,6 +4208,7 @@ static void _widget_button_release(GtkGestureSingle *gesture,
   {
     d->is_dragging = 0;
     d->drag_passthrough = 0;
+    d->drag_axis = 0;
   }
 }
 
@@ -4255,17 +4260,87 @@ static void _slider_drag_to(dt_bauhaus_widget_t *w,
   darktable.control->element = DT_ACTION_ELEMENT_VALUE;
 }
 
+static GtkScrolledWindow *_slider_scrollable_ancestor(GtkWidget *widget)
+{
+  GtkWidget *sw = gtk_widget_get_ancestor(widget, GTK_TYPE_SCROLLED_WINDOW);
+  if(!sw) return NULL;
+  GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw));
+  if(!vadj) return NULL;
+  if(gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_lower(vadj)
+     <= gtk_adjustment_get_page_size(vadj) + 1.0)
+    return NULL;
+  return GTK_SCROLLED_WINDOW(sw);
+}
+
+static gboolean _gesture_root_y(GtkGesture *gesture, double *root_y)
+{
+#if !GTK_CHECK_VERSION(4, 0, 0)
+  const GdkEvent *const event = gtk_gesture_get_last_event(gesture, NULL);
+  if(event && gdk_event_get_root_coords(event, NULL, root_y))
+    return TRUE;
+#else
+  (void)gesture;
+  (void)root_y;
+#endif
+  return FALSE;
+}
+
 static void _widget_drag_update(GtkGestureDrag *gesture,
                                 const gdouble offset_x,
                                 const gdouble offset_y,
                                 GtkWidget *widget)
 {
-  (void)offset_y;
   dt_bauhaus_widget_t *w = DT_BAUHAUS_WIDGET(widget);
   if(w->type != DT_BAUHAUS_SLIDER || !w->slider.is_dragging) return;
 
+  dt_bauhaus_slider_data_t *d = &w->slider;
   gdouble start_x = 0.0, start_y = 0.0;
   if(!gtk_gesture_drag_get_start_point(gesture, &start_x, &start_y)) return;
+
+  // Axis-lock deadzone: a clearly vertical finger drag over a slider inside a
+  // scrollable module sidebar scrolls the sidebar instead of accidentally
+  // editing the slider value.
+  if(d->drag_axis == 0)
+  {
+    const double thresh = DT_PIXEL_APPLY_DPI(6.0);
+    if(fabs(offset_x) < thresh && fabs(offset_y) < thresh)
+      return;
+
+    const GdkModifierType mods = dt_key_modifier_state();
+    double root_y = 0.0;
+    if(!d->drag_passthrough
+       && dt_modifier_is(mods, 0)
+       && fabs(offset_y) > fabs(offset_x) * 1.25
+       && _slider_scrollable_ancestor(widget) != NULL
+       && _gesture_root_y(GTK_GESTURE(gesture), &root_y))
+    {
+      d->drag_axis = 2;
+      d->scroll_last_y = root_y - offset_y;
+    }
+    else
+    {
+      d->drag_axis = 1;
+    }
+  }
+
+  if(d->drag_axis == 2)
+  {
+    GtkScrolledWindow *sw = _slider_scrollable_ancestor(widget);
+    double root_y = 0.0;
+    if(sw && _gesture_root_y(GTK_GESTURE(gesture), &root_y))
+    {
+      if(!isnan(d->scroll_last_y))
+      {
+        const double dy = root_y - d->scroll_last_y;
+        GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(sw);
+        const double lo = gtk_adjustment_get_lower(vadj);
+        const double hi = MAX(lo, gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_page_size(vadj));
+        gtk_adjustment_set_value(vadj, CLAMP(gtk_adjustment_get_value(vadj) - dy, lo, hi));
+      }
+      d->scroll_last_y = root_y;
+    }
+    return;
+  }
 
   const double x = start_x + offset_x;
   if(offset_x == 0.0 && darktable.bauhaus->mouse_x == (float)x) return;
@@ -4287,7 +4362,31 @@ static void _widget_drag_end(GtkGestureDrag *gesture,
   {
     w->slider.is_dragging = 0;
     w->slider.drag_passthrough = 0;
+    w->slider.drag_axis = 0;
   }
+}
+
+static void _widget_long_press(GtkGestureLongPress *gesture,
+                               const gdouble x,
+                               const gdouble y,
+                               GtkWidget *widget)
+{
+  dt_bauhaus_widget_t *w = DT_BAUHAUS_WIDGET(widget);
+  if(w->type != DT_BAUHAUS_SLIDER) return;
+  dt_bauhaus_slider_data_t *d = &w->slider;
+  if(!d->is_dragging || d->drag_axis != 0) return;
+
+  // Touch-friendly alternative to right-click: holding still on a slider opens
+  // the precision fine-tune / numeric entry popup.
+  d->is_dragging = 0;
+  d->drag_passthrough = 0;
+  d->drag_axis = 0;
+  dt_bauhaus_t *bh = darktable.bauhaus;
+  const GdkEvent *const event = gtk_gesture_get_last_event(GTK_GESTURE(gesture), NULL);
+  if(event) bh->opentime = gdk_event_get_time((GdkEvent *)event);
+  bh->mouse_x = x;
+  bh->mouse_y = y;
+  _popup_show(widget);
 }
 
 static void _widget_motion(GtkEventControllerMotion *controller,
@@ -4389,6 +4488,11 @@ static void dt_bh_init(DtBauhausWidget *w)
   gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag), 0);
   gtk_gesture_group(drag, GTK_GESTURE(gesture));
   w->drag_gesture = drag;
+
+  GtkGesture *long_press = gtk_gesture_long_press_new(widget);
+  dt_gui_add_controller(widget, long_press);
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(long_press), GDK_BUTTON_PRIMARY);
+  g_signal_connect(long_press, "pressed", G_CALLBACK(_widget_long_press), widget);
 
   dt_gui_connect_motion(w, _widget_motion, _widget_enter, _widget_leave, widget);
 
