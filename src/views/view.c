@@ -2089,10 +2089,20 @@ static void _paint_surface(cairo_t *cr,
 
   // Check if we should use the preview pipe for fallback rendering
   // This is only valid for the main develop (not for pinned images which have dev != darktable.develop)
+  const float scale_ratio = buf_scale > 0.0f ? backbuf_scale / buf_scale : 1.0f;
+  const gboolean interactive_half_expected =
+    (port == &dev->full)
+    && dt_conf_get_bool("darkroom/ui/interactive_half_res")
+    && (dt_atomic_get_int(&dev->interactive_half_res) != 0
+        || port->pipe->changed != DT_DEV_PIPE_UNCHANGED
+        || port->pipe->status != DT_DEV_PIXELPIPE_VALID);
+  const gboolean scale_mismatch =
+    fabsf(scale_ratio - 1.0f) > .09f
+    && !(interactive_half_expected && fabsf(scale_ratio - 2.0f) <= .09f);
   const gboolean use_preview_fallback =
     own_frame && (dev == darktable.develop) && preview && pp->output_imgid == dev->image_storage.id &&
     (port->pipe->output_imgid != dev->image_storage.id ||
-     fabsf(backbuf_scale / buf_scale - 1.0f) > .09f ||
+     scale_mismatch ||
      floor(maxw / 2 / back_scale) - 1 > MIN(-cov_trans_x, cov_trans_x + buf_width) ||
      floor(maxh / 2 / back_scale) - 1 > MIN(-cov_trans_y, cov_trans_y + buf_height)) &&
     (port == &dev->full || port == &dev->preview2);

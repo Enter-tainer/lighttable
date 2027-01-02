@@ -3567,6 +3567,7 @@ static void _area_finish_drag(dt_iop_module_t *self)
     dt_iop_gui_enter_critical_section(self);
     g->area_dragging = FALSE;
     dt_iop_gui_leave_critical_section(self);
+    dt_dev_interactive_drag_end(self->dev);
   }
 }
 
@@ -3602,8 +3603,12 @@ static void _area_handle_motion(dt_iop_module_t *self,
   _area_update_cursor(g, x, y);
   dt_iop_gui_leave_critical_section(self);
 
-  if(changed && !g->drag_update_idle)
-    g->drag_update_idle = g_timeout_add(40, _area_drag_commit_idle, self);
+  if(changed)
+  {
+    dt_dev_interactive_drag_begin(self->dev);
+    if(!g->drag_update_idle)
+      g->drag_update_idle = g_timeout_add(40, _area_drag_commit_idle, self);
+  }
 
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }

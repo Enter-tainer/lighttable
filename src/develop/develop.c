@@ -179,6 +179,47 @@ void dt_dev_init(dt_develop_t *dev,
   // Initialize pinned image state
   dev->preview2_pinned = FALSE;
   dev->preview2_pinned_dev = NULL;
+
+  dt_atomic_set_int(&dev->interactive_half_res, 0);
+  dev->interactive_settle_id = 0;
+}
+
+static gboolean _dev_interactive_settle_cb(gpointer data)
+{
+  dt_develop_t *dev = (dt_develop_t *)data;
+  dev->interactive_settle_id = 0;
+  if(dt_atomic_exch_int(&dev->interactive_half_res, 0) && dev->gui_attached && dev->full.pipe)
+  {
+    dev->full.pipe->changed |= DT_DEV_PIPE_ZOOMED;
+    if(dt_pipe_processing(dev->full.pipe))
+      dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_ZOOM);
+    if(dev->full.widget)
+      dt_control_queue_redraw_widget(dev->full.widget);
+    dt_dev_process_image(dev);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+void dt_dev_interactive_drag_begin(dt_develop_t *dev)
+{
+  if(!dev || !dev->gui_attached || !dt_conf_get_bool("darkroom/ui/interactive_half_res"))
+    return;
+  if(dev->interactive_settle_id)
+  {
+    g_source_remove(dev->interactive_settle_id);
+    dev->interactive_settle_id = 0;
+  }
+  dt_atomic_set_int(&dev->interactive_half_res, 1);
+}
+
+void dt_dev_interactive_drag_end(dt_develop_t *dev)
+{
+  if(!dev) return;
+  if(!dt_atomic_get_int(&dev->interactive_half_res) && !dev->interactive_settle_id)
+    return;
+  if(dev->interactive_settle_id)
+    g_source_remove(dev->interactive_settle_id);
+  dev->interactive_settle_id = g_timeout_add(150, _dev_interactive_settle_cb, dev);
 }
 
 // Shutdown and cleanup a pinned dev, waiting for any in-progress jobs
@@ -211,6 +252,12 @@ static void _cleanup_pinned_dev(dt_develop_t *pinned_dev)
 void dt_dev_cleanup(dt_develop_t *dev)
 {
   if(!dev) return;
+  if(dev->interactive_settle_id)
+  {
+    g_source_remove(dev->interactive_settle_id);
+    dev->interactive_settle_id = 0;
+  }
+  dt_atomic_set_int(&dev->interactive_half_res, 0);
   // image_cache does not have to be unref'd, this is done outside develop module.
   dt_dev_init_chroma(dev);
 
@@ -905,11 +952,14 @@ restart:
     dt_dev_zoom_t zoom;
     int closeup;
     dt_dev_get_viewport_params(port, &zoom, &closeup, &zoom_x, &zoom_y);
-    scale = dt_dev_get_zoom_scale(port, zoom, 1.0f, FALSE) * port->ppd;
+    const gboolean half_res = (port == &dev->full)
+      && dt_atomic_get_int(&dev->interactive_half_res) != 0;
+    const float res_factor = half_res ? 0.5f : 1.0f;
+    scale = dt_dev_get_zoom_scale(port, zoom, 1.0f, FALSE) * port->ppd * res_factor;
     // Make sure we always have enough data for the port's width & height
     const int cscale = 1 << closeup;
-    window_width = port->width * port->ppd * anticipate_move / cscale + 2*cscale;
-    window_height = port->height * port->ppd * anticipate_move / cscale + 2*cscale;
+    window_width = (int)ceilf(port->width * port->ppd * anticipate_move * res_factor / cscale) + 2*cscale;
+    window_height = (int)ceilf(port->height * port->ppd * anticipate_move * res_factor / cscale) + 2*cscale;
   }
 
   const int pipe_width = scale * pipe->processed_width;
@@ -1146,6 +1196,12 @@ float dt_dev_get_zoomed_in(void)
 void dt_dev_load_image(dt_develop_t *dev,
                        const dt_imgid_t imgid)
 {
+  if(dev->interactive_settle_id)
+  {
+    g_source_remove(dev->interactive_settle_id);
+    dev->interactive_settle_id = 0;
+  }
+  dt_atomic_set_int(&dev->interactive_half_res, 0);
   dt_lock_image(imgid);
 
   _dt_dev_load_raw(dev, imgid);

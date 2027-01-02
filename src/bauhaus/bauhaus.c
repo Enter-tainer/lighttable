@@ -4209,6 +4209,7 @@ static void _widget_button_release(GtkGestureSingle *gesture,
     d->is_dragging = 0;
     d->drag_passthrough = 0;
     d->drag_axis = 0;
+    dt_dev_interactive_drag_end(darktable.develop);
   }
 }
 
@@ -4345,6 +4346,7 @@ static void _widget_drag_update(GtkGestureDrag *gesture,
   const double x = start_x + offset_x;
   if(offset_x == 0.0 && darktable.bauhaus->mouse_x == (float)x) return;
 
+  dt_dev_interactive_drag_begin(darktable.develop);
   _slider_drag_to(w, x, dt_key_modifier_state());
   gtk_widget_queue_draw(widget);
 }
@@ -4363,6 +4365,7 @@ static void _widget_drag_end(GtkGestureDrag *gesture,
     w->slider.is_dragging = 0;
     w->slider.drag_passthrough = 0;
     w->slider.drag_axis = 0;
+    dt_dev_interactive_drag_end(darktable.develop);
   }
 }
 

@@ -454,6 +454,7 @@ static void _drawable_drag_end(GtkGestureDrag* g,
                                dt_scopes_t *s)
 {
   s->dragging = FALSE;
+  dt_dev_interactive_drag_end(darktable.develop);
   dt_control_change_cursor(s->highlight == DT_SCOPES_HIGHLIGHT_NONE
                            ? "default" : "grab");
 }
@@ -474,6 +475,7 @@ static void _drawable_drag_update(GtkGestureDrag* gesture,
     const gdouble ox = offset_x - s->last_offset_x;
     const gdouble oy = offset_y - s->last_offset_y;
     const double delta = dt_scopes_call(cur_mode, get_exposure_delta, ox, oy);
+    dt_dev_interactive_drag_begin(darktable.develop);
     dt_dev_exposure_handle_event(1, delta, dt_gdk_event_get_state(event),
                                  s->highlight == DT_SCOPES_HIGHLIGHT_BLACK_POINT);
     s->last_offset_x = offset_x;

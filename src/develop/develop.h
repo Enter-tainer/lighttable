@@ -426,10 +426,19 @@ typedef struct dt_develop_t
   // When pinned, this holds its own image, history, iop modules, and pipeline
   gboolean preview2_pinned;                       // Whether the second window is pinned to a specific image
   struct dt_develop_t *preview2_pinned_dev;       // Separate develop for pinned image (NULL when not pinned)
+
+  // interactive half-resolution preview while dragging controls
+  dt_atomic_int interactive_half_res;
+  guint interactive_settle_id;
 } dt_develop_t;
 
 void dt_dev_init(dt_develop_t *dev, gboolean gui_attached);
 void dt_dev_cleanup(dt_develop_t *dev);
+
+// enter/exit temporary half-resolution rendering on the main darkroom pipe
+// while dragging sliders, tone curves, or scope exposure
+void dt_dev_interactive_drag_begin(dt_develop_t *dev);
+void dt_dev_interactive_drag_end(dt_develop_t *dev);
 
 void dt_dev_process_image_job(dt_develop_t *dev,
                               dt_dev_viewport_t *port,

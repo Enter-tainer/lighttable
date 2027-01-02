@@ -1760,6 +1760,13 @@
     <shortdescription>double-click/double-tap toggles zoom in darkroom</shortdescription>
     <longdescription>if enabled, double-clicking or double-tapping the darkroom canvas toggles between fit and 100% zoom instead of switching back to lighttable</longdescription>
   </dtconfig>
+  <dtconfig prefs="darkroom" section="general">
+    <name>darkroom/ui/interactive_half_res</name>
+    <type>bool</type>
+    <default>true</default>
+    <shortdescription>use half-resolution preview while dragging controls</shortdescription>
+    <longdescription>if enabled, darkroom renders the main viewport at half resolution while actively dragging sliders, tone curves or scope exposure, and automatically renders a full-resolution frame 150 ms after release</longdescription>
+  </dtconfig>
   <dtconfig prefs="darkroom" section="modules">
     <name>channel_display</name>
     <type>
