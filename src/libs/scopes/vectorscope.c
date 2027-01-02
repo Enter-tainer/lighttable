@@ -95,6 +95,8 @@ const float dt_scopes_vec_color_harmony_width[DT_COLOR_HARMONY_WIDTH_N] =
 typedef struct dt_scopes_vec_t
 {
   uint8_t *vectorscope_graph, *vectorscope_bkgd;
+  uint32_t *partial_binned;
+  size_t partial_binned_pad;
   float vectorscope_pt[2];            // point colorpicker position
   GSList *vectorscope_samples;        // live samples position
   int selected_sample;                // position of the selected live sample in the list
@@ -508,55 +510,27 @@ static void _vec_process(dt_scopes_mode_t *const self,
   // locus -- or the reverse, adapt the spectral locus to the
   // histogram profile PCS (always D50)?
   //
-  // FIXME: pre-allocate? -- use the same buffer as for waveform?
-  dt_atomic_int *const restrict binned = (dt_atomic_int*)dt_calloc_align_int(diam_px * diam_px);
-  // FIXME: move verbosed interleaved comments into a method note at
-  // the start, as the code itself is succinct and clear
-  //
-  // FIXME: even with getting rid of the extra profile conversion hop
-  // there's no noticeable speedup -- maybe this loop is memory bound
-  // -- if can get rid of one of the output buffers and still no
-  // speedup, consider doing more work in this loop, such as atomic
-  // binning
-  //
-  // FIXME: make 2x2 averaging be conditional on preprocessor define
-  //
-  // FIXME: average neighboring pixels on x but not y -- may be enough of an optimization
+  // Reuse a per-thread binning buffer to eliminate cross-core atomic
+  // contention on neutral gray pixels and per-frame heap alloc/free.
+  const size_t nbins = (size_t)diam_px * diam_px;
+  const size_t nthreads = dt_get_num_threads();
+  if(!d->partial_binned)
+    d->partial_binned = dt_calloc_perthread(nbins, sizeof(uint32_t), &d->partial_binned_pad);
+  else
+    memset(d->partial_binned, 0, nthreads * d->partial_binned_pad * sizeof(uint32_t));
+  uint32_t *const restrict partial_binned = d->partial_binned;
+  const size_t bin_pad = d->partial_binned_pad;
+  if(!partial_binned) return;
+
   const int sample_max_x = sample_width - (sample_width % 2);
   const int sample_max_y = sample_height - (sample_height % 2);
-  // FIXME: if decimate/downsample, should blur before this
-  //
-  // FIXME: instead of scaling, if chromaticity really depends only on
-  // XY, then make a lookup on startup of for each grid cell on graph
-  // output the minimum XY to populate that cell, then either
-  // brute-force scan that LUT, or start from position of last pixel
-  // and scan, or do an optimized search (1/2, 1/2, 1/2, etc.) --
-  // would also find point sample pixel this way
 
   DT_OMP_FOR(collapse(2))
   for(size_t y=0; y<sample_max_y; y+=2)
     for(size_t x=0; x<sample_max_x; x+=2)
     {
-      // FIXME: There are unnecessary color math hops. Right now the
-      // data comes into dt_lib_histogram_process() in a known profile
-      // (usually from pixelpipe). Then (usually) it gets converted to
-      // the histogram profile. Here it gets converted to XYZ D50
-      // before making its way to L*u*v* or JzAzBz:
-      //   RGB (pixelpipe) -> XYZ(PCS, D50) -> RGB (histogram) -> XYZ (PCS, D50) -> chromaticity
-      // Given that the histogram profile is "well behaved" and the
-      // conversion to histogram profile is relative colorimetric, could
-      // instead:
-      //   RGB (pixelpipe) -> XYZ(PCS, D50) -> chromaticity
-      // A catch is that pixelpipe RGB may be a CLUT profile, hence would
-      // need to have an LCMS path unless histogram moves to before colorout.
+      uint32_t *const restrict binned = dt_get_perthread(partial_binned, bin_pad);
       dt_aligned_pixel_t RGB = {0.f}, chromaticity;
-      // FIXME: for speed, downsample 2x2 -> 1x1 here, which still
-      // should produce enough chromaticity data -- Question:
-      // AVERAGE(RGBx4) -> chromaticity, or AVERAGE((RGB ->
-      // chromaticity)x4)?
-      //
-      // FIXME: could compromise and downsample to 2x1 -- may also be
-      // a bit faster than skipping rows
       const float *const restrict px =
         DT_IS_ALIGNED((const float *const restrict)input +
                       4U * ((y + roi->crop_y) * roi->width + x + roi->crop_x));
@@ -566,19 +540,14 @@ static void _vec_process(dt_scopes_mode_t *const self,
             RGB[ch] += px[4U * (yy * roi->width + xx) + ch] * 0.25f;
 
       _get_chromaticity(RGB, chromaticity, vs_type, vs_prof, rgb2ryb_ypp);
-      // FIXME: we ignore the L or Jz components -- do they optimize
-      // out of the above code, or would in particular a XYZ_2_AzBz
-      // but helpful?
       if(vs_scale == DT_SCOPES_VEC_SCALE_LOGARITHMIC)
         log_scale(&chromaticity[1], &chromaticity[2], max_radius);
 
-      // FIXME: make cx,cy which are float, check 0 <= cx < 1, then multiply by diam_px
       const int out_x = (diam_px-1) * (chromaticity[1] / max_diam + 0.5f);
       const int out_y = (diam_px-1) * (chromaticity[2] / max_diam + 0.5f);
 
-      // clip any out-of-scale values, so there aren't light edges
       if(out_x >= 0 && out_x <= diam_px-1 && out_y >= 0 && out_y <= diam_px-1)
-        dt_atomic_add_int(binned + out_y * diam_px + out_x, 1);
+        binned[out_y * diam_px + out_x]++;
     }
 
   dt_aligned_pixel_t RGB = {0.f}, chromaticity;
@@ -649,17 +618,21 @@ static void _vec_process(dt_scopes_mode_t *const self,
   const float gain = 1.f / 30.f;
   const float scale = gain * (diam_px * diam_px) / (sample_width * sample_height);
 
-  // loop appears to be too small to benefit w/OpenMP
-  // FIXME: is this still true?
-  for(size_t out_y = 0; out_y < diam_px; out_y++)
-    for(size_t out_x = 0; out_x < diam_px; out_x++)
+  DT_OMP_FOR()
+  for(size_t out_y = 0; out_y < (size_t)diam_px; out_y++)
+  {
+    uint8_t *const restrict row = graph + out_y * out_stride;
+    const size_t row_off = out_y * diam_px;
+    for(size_t out_x = 0; out_x < (size_t)diam_px; out_x++)
     {
-      const int count = binned[out_y * diam_px + out_x];
+      uint32_t count = 0;
+      for(size_t n = 0; n < nthreads; n++)
+        count += ((uint32_t *)dt_get_bythread(partial_binned, bin_pad, n))[row_off + out_x];
       const float intensity = lut[(int)(MIN(1.f, scale * count) * lutmax)];
-      graph[out_y * out_stride + out_x] = intensity * 255.0f;
+      row[out_x] = intensity * 255.0f;
     }
+  }
 
-  dt_free_align(binned);
   self->update_counter = self->scopes->update_counter;
 }
 
@@ -1467,6 +1440,8 @@ static void _vec_gui_cleanup(dt_scopes_mode_t *const self)
 
   dt_free_align(d->vectorscope_graph);
   dt_free_align(d->vectorscope_bkgd);
+  dt_free_align(d->partial_binned);
+  d->partial_binned = NULL;
   if(d->vectorscope_samples)
     g_slist_free_full((GSList *)d->vectorscope_samples, free);
   d->vectorscope_samples = NULL;

@@ -48,7 +48,23 @@ typedef struct dt_scopes_wave_t
   GtkWidget *orient_button;           // GtkButton -- horizontal or vertical
   // state set by buttons
   dt_wave_orient_t orient;
+  // cached composited ARGB32 surface to avoid recreating 4 Cairo surfaces per redraw
+  cairo_surface_t *cached_surface;
+  int cached_counter;
+  dt_wave_orient_t cached_orient;
+  gboolean cached_parade;
+  gboolean cached_channels[3];
 } dt_scopes_wave_t;
+
+static void _wave_invalidate_cache(dt_scopes_wave_t *const d)
+{
+  if(d->cached_surface)
+  {
+    cairo_surface_destroy(d->cached_surface);
+    d->cached_surface = NULL;
+  }
+  d->cached_counter = -1;
+}
 
 
 const char* _wave_name(const dt_scopes_mode_t *const self)
@@ -80,37 +96,6 @@ static void _wave_process(dt_scopes_mode_t *const self,
   d->waveform_bins = num_bins;
   const size_t num_tones = d->waveform_tones;
 
-  // Note that, with current constants, the input buffer is from the
-  // preview pixelpipe and should be <= 1440x900x4. The output buffer
-  // will be <= 360x160x3. Hence process works with a relatively small
-  // quantity of data.
-  size_t bin_pad;
-  uint32_t *const restrict partial_binned =
-    dt_calloc_perthread(3U * num_bins * num_tones, sizeof(uint32_t), &bin_pad);
-
-  DT_OMP_FOR()
-  for(size_t y=0; y<sample_height; y++)
-  {
-    const float *const restrict px = DT_IS_ALIGNED((const float *const restrict)input +
-                                                   4U * ((y + roi->crop_y) * roi->width));
-    uint32_t *const restrict binned = dt_get_perthread(partial_binned, bin_pad);
-    for(size_t x=0; x<sample_width; x++)
-    {
-      const size_t bin = (orient == DT_WAVE_ORIENT_HORI ? x : y) / samples_per_bin;
-      size_t tone[4] DT_ALIGNED_PIXEL;
-      for_each_channel(ch, aligned(px,tone:16))
-      {
-        // 1.0 is at 8/9 of the height!
-        const float v = (8.0f / 9.0f) * px[4U * (x + roi->crop_x) + ch];
-        // Using ceilf brings everything <= 0 to bottom tone,
-        // everything > 1.0f/(num_tones-1) to top tone.
-        tone[ch] = ceilf(CLAMPS(v, 0.0f, 1.0f) * (num_tones-1));
-      }
-      for(size_t ch = 0; ch < 3; ch++)
-        binned[num_tones * (ch * num_bins + bin) + tone[ch]]++;
-    }
-  }
-
   // shortcut to change from linear to display gamma -- borrow hybrid log-gamma LUT
   const dt_iop_order_iccprofile_info_t *const profile =
     dt_ioppr_add_profile_info_to_list(darktable.develop, DT_COLORSPACE_HLG_REC2020,
@@ -123,41 +108,108 @@ static void _wave_process(dt_scopes_mode_t *const self,
     (CAIRO_FORMAT_A8,
      orient == DT_WAVE_ORIENT_HORI ? num_bins : num_tones);
 
-  // Every bin_width x height portion of the image is being described
-  // in a 1 pixel x waveform_tones portion of the histogram.
-  // NOTE: if constant is decreased, will brighten output
-
-  // FIXME: instead of using an area-beased scale, figure out max bin
-  // count and scale to that?
-
   const float brightness = num_tones / 40.0f;
   const float scale = brightness / ((orient == DT_WAVE_ORIENT_HORI
                                      ? sample_height
                                      : sample_width) * samples_per_bin);
-  const size_t nthreads = dt_get_num_threads();
+  const float tone_scale = (8.0f / 9.0f) * (float)(num_tones - 1);
+  const float max_tone_f = (float)(num_tones - 1);
+  uint8_t *const restrict wf_img0 = DT_IS_ALIGNED((uint8_t *const restrict)d->waveform_img[0]);
+  uint8_t *const restrict wf_img1 = DT_IS_ALIGNED((uint8_t *const restrict)d->waveform_img[1]);
+  uint8_t *const restrict wf_img2 = DT_IS_ALIGNED((uint8_t *const restrict)d->waveform_img[2]);
 
-  DT_OMP_FOR(collapse(3))
-  for(size_t ch = 0; ch < 3; ch++)
-    for(size_t bin = 0; bin < num_bins; bin++)
-      for(size_t tone = 0; tone < num_tones; tone++)
+  // Process disjoint bin strips directly in L1-resident stack buffers: avoids
+  // allocating/zeroing/merging an ~11 MB per-thread histogram every preview frame
+  // and eliminates per-pixel integer division and ceilf() libm calls.
+  if(orient == DT_WAVE_ORIENT_HORI)
+  {
+    const size_t strip_bins = 16;
+    DT_OMP_FOR()
+    for(size_t bin0 = 0; bin0 < num_bins; bin0 += strip_bins)
+    {
+      const size_t nb = MIN(strip_bins, num_bins - bin0);
+      uint32_t binned[3 * 16 * 160];
+      memset(binned, 0, sizeof(uint32_t) * 3 * nb * num_tones);
+
+      const size_t x_start = bin0 * samples_per_bin;
+      for(size_t y = 0; y < (size_t)sample_height; y++)
       {
-        uint8_t *const restrict wf_img =
-          DT_IS_ALIGNED((uint8_t *const restrict)d->waveform_img[ch]);
-        uint32_t acc = 0;
-        for(size_t n = 0; n < nthreads; n++)
+        const float *const restrict row =
+          input + 4U * ((y + roi->crop_y) * roi->width + roi->crop_x + x_start);
+        size_t x_off = 0;
+        for(size_t b = 0; b < nb; b++)
         {
-          uint32_t *const restrict binned = dt_get_bythread(partial_binned, bin_pad, n);
-          acc += binned[num_tones * (ch * num_bins + bin) + tone];
+          const size_t x_end = MIN((bin0 + b + 1) * samples_per_bin, (size_t)sample_width) - x_start;
+          uint32_t *const restrict h0 = binned + (0 * nb + b) * num_tones;
+          uint32_t *const restrict h1 = binned + (1 * nb + b) * num_tones;
+          uint32_t *const restrict h2 = binned + (2 * nb + b) * num_tones;
+          for(; x_off < x_end; x_off++)
+          {
+            const float *const px = row + 4U * x_off;
+            const float v0 = CLAMPS(px[0] * tone_scale, 0.0f, max_tone_f);
+            const float v1 = CLAMPS(px[1] * tone_scale, 0.0f, max_tone_f);
+            const float v2 = CLAMPS(px[2] * tone_scale, 0.0f, max_tone_f);
+            const int i0 = (int)v0, i1 = (int)v1, i2 = (int)v2;
+            h0[i0 + (v0 > (float)i0)]++;
+            h1[i1 + (v1 > (float)i1)]++;
+            h2[i2 + (v2 > (float)i2)]++;
+          }
         }
-        const float linear = MIN(1.f, scale * acc);
-        const uint8_t display = lut[(int)(linear * lutmax)] * 255.f;
-        if(orient == DT_WAVE_ORIENT_HORI)
-          wf_img[tone * wf_img_stride + bin] = display;
-        else
-          wf_img[bin * wf_img_stride + tone] = display;
       }
 
-  dt_free_align(partial_binned);
+      for(size_t b = 0; b < nb; b++)
+      {
+        const size_t bin = bin0 + b;
+        const uint32_t *const restrict h0 = binned + (0 * nb + b) * num_tones;
+        const uint32_t *const restrict h1 = binned + (1 * nb + b) * num_tones;
+        const uint32_t *const restrict h2 = binned + (2 * nb + b) * num_tones;
+        for(size_t tone = 0; tone < num_tones; tone++)
+        {
+          const size_t dst_idx = tone * wf_img_stride + bin;
+          wf_img0[dst_idx] = (uint8_t)(lut[(int)(MIN(1.f, scale * h0[tone]) * lutmax)] * 255.f);
+          wf_img1[dst_idx] = (uint8_t)(lut[(int)(MIN(1.f, scale * h1[tone]) * lutmax)] * 255.f);
+          wf_img2[dst_idx] = (uint8_t)(lut[(int)(MIN(1.f, scale * h2[tone]) * lutmax)] * 255.f);
+        }
+      }
+    }
+  }
+  else
+  {
+    DT_OMP_FOR()
+    for(size_t bin = 0; bin < num_bins; bin++)
+    {
+      uint32_t h0[160] = { 0 };
+      uint32_t h1[160] = { 0 };
+      uint32_t h2[160] = { 0 };
+      const size_t y0 = bin * samples_per_bin;
+      const size_t y1 = MIN(y0 + samples_per_bin, (size_t)sample_height);
+      for(size_t y = y0; y < y1; y++)
+      {
+        const float *const restrict row =
+          input + 4U * ((y + roi->crop_y) * roi->width + roi->crop_x);
+        for(size_t x = 0; x < (size_t)sample_width; x++)
+        {
+          const float *const px = row + 4U * x;
+          const float v0 = CLAMPS(px[0] * tone_scale, 0.0f, max_tone_f);
+          const float v1 = CLAMPS(px[1] * tone_scale, 0.0f, max_tone_f);
+          const float v2 = CLAMPS(px[2] * tone_scale, 0.0f, max_tone_f);
+          const int i0 = (int)v0, i1 = (int)v1, i2 = (int)v2;
+          h0[i0 + (v0 > (float)i0)]++;
+          h1[i1 + (v1 > (float)i1)]++;
+          h2[i2 + (v2 > (float)i2)]++;
+        }
+      }
+      uint8_t *const restrict dst0 = wf_img0 + bin * wf_img_stride;
+      uint8_t *const restrict dst1 = wf_img1 + bin * wf_img_stride;
+      uint8_t *const restrict dst2 = wf_img2 + bin * wf_img_stride;
+      for(size_t tone = 0; tone < num_tones; tone++)
+      {
+        dst0[tone] = (uint8_t)(lut[(int)(MIN(1.f, scale * h0[tone]) * lutmax)] * 255.f);
+        dst1[tone] = (uint8_t)(lut[(int)(MIN(1.f, scale * h1[tone]) * lutmax)] * 255.f);
+        dst2[tone] = (uint8_t)(lut[(int)(MIN(1.f, scale * h2[tone]) * lutmax)] * 255.f);
+      }
+    }
+  }
 
   // waveform and rgb parade share underlying data, so updates to one update both
   self->scopes->modes[DT_SCOPES_MODE_WAVEFORM].update_counter =
@@ -214,45 +266,64 @@ static void _wave_draw(const dt_scopes_mode_t *const self,
                        const int height,
                        const scopes_channels_t channels)
 {
-  const dt_scopes_wave_t *const d = self->data;
+  dt_scopes_wave_t *const d = self->data;
 
   // FIXME: need this if we have a working update counter?
   if(!d->waveform_bins) return;
 
-  // composite before scaling to screen dimensions, as scaling each
-  // layer on draw causes a >2x slowdown
-  const double alpha_chroma = 0.75, desat_over = 0.75, alpha_over = 0.35;
   const int img_width = d->orient == DT_WAVE_ORIENT_HORI
     ? d->waveform_bins : d->waveform_tones;
   const int img_height = d->orient == DT_WAVE_ORIENT_HORI
     ? d->waveform_tones : d->waveform_bins;
-  const size_t img_stride = cairo_format_stride_for_width(CAIRO_FORMAT_A8, img_width);
-  cairo_surface_t *cs[3] = { NULL, NULL, NULL };
-  cairo_surface_t *cst = cairo_image_surface_create
-    (CAIRO_FORMAT_ARGB32, img_width, img_height);
 
-  cairo_t *crt = cairo_create(cst);
-  cairo_set_operator(crt, CAIRO_OPERATOR_ADD);
-  for(int ch = 0; ch < 3; ch++)
-    if(channels[ch])
-    {
-      cs[ch] = cairo_image_surface_create_for_data(d->waveform_img[ch], CAIRO_FORMAT_A8,
-                                                   img_width, img_height, img_stride);
-      cairo_set_source_rgba(crt, ch==0 ? 1.:0., ch==1 ? 1.:0., ch==2 ? 1.:0., alpha_chroma);
-      cairo_mask_surface(crt, cs[ch], 0., 0.);
-    }
-  cairo_set_operator(crt, CAIRO_OPERATOR_HARD_LIGHT);
-  for(int ch = 0; ch < 3; ch++)
-    if(cs[ch])
-    {
-      cairo_set_source_rgba(crt,
-                            ch==0 ? 1.:desat_over,
-                            ch==1 ? 1.:desat_over,
-                            ch==2 ? 1.:desat_over, alpha_over);
-      cairo_mask_surface(crt, cs[ch], 0., 0.);
-      cairo_surface_destroy(cs[ch]);
-    }
-  cairo_destroy(crt);
+  const gboolean cache_valid = d->cached_surface != NULL
+    && !d->cached_parade
+    && d->cached_counter == self->update_counter
+    && d->cached_orient == d->orient
+    && d->cached_channels[0] == channels[0]
+    && d->cached_channels[1] == channels[1]
+    && d->cached_channels[2] == channels[2]
+    && cairo_image_surface_get_width(d->cached_surface) == img_width
+    && cairo_image_surface_get_height(d->cached_surface) == img_height;
+
+  if(!cache_valid)
+  {
+    _wave_invalidate_cache(d);
+    const double alpha_chroma = 0.75, desat_over = 0.75, alpha_over = 0.35;
+    const size_t img_stride = cairo_format_stride_for_width(CAIRO_FORMAT_A8, img_width);
+    cairo_surface_t *cs[3] = { NULL, NULL, NULL };
+    cairo_surface_t *cst = cairo_image_surface_create
+      (CAIRO_FORMAT_ARGB32, img_width, img_height);
+
+    cairo_t *crt = cairo_create(cst);
+    cairo_set_operator(crt, CAIRO_OPERATOR_ADD);
+    for(int ch = 0; ch < 3; ch++)
+      if(channels[ch])
+      {
+        cs[ch] = cairo_image_surface_create_for_data(d->waveform_img[ch], CAIRO_FORMAT_A8,
+                                                     img_width, img_height, img_stride);
+        cairo_set_source_rgba(crt, ch==0 ? 1.:0., ch==1 ? 1.:0., ch==2 ? 1.:0., alpha_chroma);
+        cairo_mask_surface(crt, cs[ch], 0., 0.);
+      }
+    cairo_set_operator(crt, CAIRO_OPERATOR_HARD_LIGHT);
+    for(int ch = 0; ch < 3; ch++)
+      if(cs[ch])
+      {
+        cairo_set_source_rgba(crt,
+                              ch==0 ? 1.:desat_over,
+                              ch==1 ? 1.:desat_over,
+                              ch==2 ? 1.:desat_over, alpha_over);
+        cairo_mask_surface(crt, cs[ch], 0., 0.);
+        cairo_surface_destroy(cs[ch]);
+      }
+    cairo_destroy(crt);
+
+    d->cached_surface = cst;
+    d->cached_counter = self->update_counter;
+    d->cached_orient = d->orient;
+    d->cached_parade = FALSE;
+    for(int ch = 0; ch < 3; ch++) d->cached_channels[ch] = channels[ch];
+  }
 
   // scale and write to output buffer
   cairo_save(cr);
@@ -267,9 +338,8 @@ static void _wave_draw(const dt_scopes_mode_t *const self,
     cairo_scale(cr, (float)width/img_width, (float)height/img_height);
   }
   cairo_set_operator(cr, CAIRO_OPERATOR_ADD);
-  cairo_set_source_surface(cr, cst, 0., 0.);
+  cairo_set_source_surface(cr, d->cached_surface, 0., 0.);
   cairo_paint(cr);
-  cairo_surface_destroy(cst);
   cairo_restore(cr);
 }
 
@@ -301,6 +371,7 @@ static void _wave_clear(dt_scopes_mode_t *const self)
   // FIXME: make sure this is actually called appropriately in histogram.c
   dt_scopes_wave_t *const d = self->data;
   d->waveform_bins = 0;
+  _wave_invalidate_cache(d);
 }
 
 static void _wave_update_buttons(const dt_scopes_mode_t *const self)
@@ -418,6 +489,7 @@ static void _wave_add_options(dt_scopes_mode_t *const self,
 static void _wave_gui_cleanup(dt_scopes_mode_t *const self)
 {
   dt_scopes_wave_t *d = self->data;
+  _wave_invalidate_cache(d);
   for(int ch=0; ch<3; ch++)
     dt_free_align(d->waveform_img[ch]);
 
@@ -458,50 +530,63 @@ static void _parade_draw(const dt_scopes_mode_t *const self,
                          const int width,
                          const int height)
 {
-  const dt_scopes_wave_t *const d = self->data;
+  dt_scopes_wave_t *const d = self->data;
 
   // FIXME: need this if we have a working update counter?
   if(!d->waveform_bins) return;
 
-  // same composite-to-temp optimization as in waveform code above
-  const double alpha_chroma = 0.85, desat_over = 0.85, alpha_over = 0.65;
   const int img_width = d->orient == DT_WAVE_ORIENT_HORI
     ? d->waveform_bins : d->waveform_tones;
   const int img_height = d->orient == DT_WAVE_ORIENT_HORI
     ? d->waveform_tones : d->waveform_bins;
-  const size_t img_stride = cairo_format_stride_for_width(CAIRO_FORMAT_A8, img_width);
-  cairo_surface_t *cst =
-    cairo_image_surface_create(CAIRO_FORMAT_ARGB32, img_width, img_height);
 
-  cairo_t *crt = cairo_create(cst);
-  // Though this scales and throws away data on each composite, it
-  // appears to be fastest and least memory wasteful. The bin-wise
-  // resolution will be visually equivalent to waveform.
-  if(d->orient == DT_WAVE_ORIENT_HORI)
-    cairo_scale(crt, 1./3., 1.);
-  else
-    cairo_scale(crt, 1., 1./3.);
-  for(int ch = 0; ch < 3; ch++)
+  const gboolean cache_valid = d->cached_surface != NULL
+    && d->cached_parade
+    && d->cached_counter == self->update_counter
+    && d->cached_orient == d->orient
+    && cairo_image_surface_get_width(d->cached_surface) == img_width
+    && cairo_image_surface_get_height(d->cached_surface) == img_height;
+
+  if(!cache_valid)
   {
-    cairo_surface_t *cs
-      = cairo_image_surface_create_for_data(d->waveform_img[ch], CAIRO_FORMAT_A8,
-                                            img_width, img_height, img_stride);
-    cairo_set_source_rgba(crt, ch==0 ? 1.:0., ch==1 ? 1.:0., ch==2 ? 1.:0., alpha_chroma);
-    cairo_set_operator(crt, CAIRO_OPERATOR_ADD);
-    cairo_mask_surface(crt, cs, 0., 0.);
-    cairo_set_operator(crt, CAIRO_OPERATOR_HARD_LIGHT);
-    cairo_set_source_rgba(crt,
-                          ch==0 ? 1.:desat_over,
-                          ch==1 ? 1.:desat_over,
-                          ch==2 ? 1.:desat_over, alpha_over);
-    cairo_mask_surface(crt, cs, 0., 0.);
-    cairo_surface_destroy(cs);
+    _wave_invalidate_cache(d);
+    const double alpha_chroma = 0.85, desat_over = 0.85, alpha_over = 0.65;
+    const size_t img_stride = cairo_format_stride_for_width(CAIRO_FORMAT_A8, img_width);
+    cairo_surface_t *cst =
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, img_width, img_height);
+
+    cairo_t *crt = cairo_create(cst);
     if(d->orient == DT_WAVE_ORIENT_HORI)
-      cairo_translate(crt, img_width, 0);
+      cairo_scale(crt, 1./3., 1.);
     else
-      cairo_translate(crt, 0, img_height);
+      cairo_scale(crt, 1., 1./3.);
+    for(int ch = 0; ch < 3; ch++)
+    {
+      cairo_surface_t *cs
+        = cairo_image_surface_create_for_data(d->waveform_img[ch], CAIRO_FORMAT_A8,
+                                              img_width, img_height, img_stride);
+      cairo_set_source_rgba(crt, ch==0 ? 1.:0., ch==1 ? 1.:0., ch==2 ? 1.:0., alpha_chroma);
+      cairo_set_operator(crt, CAIRO_OPERATOR_ADD);
+      cairo_mask_surface(crt, cs, 0., 0.);
+      cairo_set_operator(crt, CAIRO_OPERATOR_HARD_LIGHT);
+      cairo_set_source_rgba(crt,
+                            ch==0 ? 1.:desat_over,
+                            ch==1 ? 1.:desat_over,
+                            ch==2 ? 1.:desat_over, alpha_over);
+      cairo_mask_surface(crt, cs, 0., 0.);
+      cairo_surface_destroy(cs);
+      if(d->orient == DT_WAVE_ORIENT_HORI)
+        cairo_translate(crt, img_width, 0);
+      else
+        cairo_translate(crt, 0, img_height);
+    }
+    cairo_destroy(crt);
+
+    d->cached_surface = cst;
+    d->cached_counter = self->update_counter;
+    d->cached_orient = d->orient;
+    d->cached_parade = TRUE;
   }
-  cairo_destroy(crt);
 
   cairo_save(cr);
   if(d->orient == DT_WAVE_ORIENT_HORI)
@@ -515,9 +600,8 @@ static void _parade_draw(const dt_scopes_mode_t *const self,
     cairo_scale(cr, (float)width/img_width, (float)height/img_height);
   }
   cairo_set_operator(cr, CAIRO_OPERATOR_ADD);
-  cairo_set_source_surface(cr, cst, 0., 0.);
+  cairo_set_source_surface(cr, d->cached_surface, 0., 0.);
   cairo_paint(cr);
-  cairo_surface_destroy(cst);
   cairo_restore(cr);
 }
 

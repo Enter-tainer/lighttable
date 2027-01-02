@@ -155,6 +155,12 @@ typedef struct dt_scopes_t
   GtkWidget *scope_draw;                        // GtkDrawingArea -- scope & resize
   // for access to data during process/draw
   dt_pthread_mutex_t lock;
+  // reusable scratch buffer for scope color conversion (avoids per-frame 20+ MB alloc/free)
+  float *work_buf;
+  size_t work_buf_floats;
+  // visibility tracking so hidden/collapsed scopes skip pixel processing
+  dt_atomic_int mapped;
+  dt_atomic_int skipped_update;
 } dt_scopes_t;
 
 /** the scope-specific function tables */

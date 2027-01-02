@@ -19,6 +19,7 @@
 
 #include "common/darktable.h"
 #include "common/color_picker.h"
+#include "common/hdr-transfer.h"
 #include "gui/accelerators.h"
 #include "scopes.h"
 #include "scopes/vectorscope.h"
@@ -78,6 +79,93 @@ int position(const dt_lib_module_t *self)
   return 1000;
 }
 
+// fast ST.2084 PQ inverse EOTF LUT for scopes (indexed by l^(1/4) so dark
+// tones where PQ is steepest retain full resolution; max error < 5e-5 vs exact
+// ST.2084, well below 160-tone waveform and 256-bin histogram quantization)
+#define SCOPE_PQ_LUT_SIZE 1024
+static float _scope_pq_lut[SCOPE_PQ_LUT_SIZE + 1];
+static gsize _scope_pq_lut_init = 0;
+
+static void _scope_pq_lut_ensure(void)
+{
+  if(g_once_init_enter(&_scope_pq_lut_init))
+  {
+    for(int i = 0; i <= SCOPE_PQ_LUT_SIZE; i++)
+    {
+      const float t = (float)i / (float)SCOPE_PQ_LUT_SIZE;
+      const float t2 = t * t;
+      const float l = t2 * t2;
+      const float p = powf(l, DT_HDR_PQ_M1);
+      _scope_pq_lut[i] = powf((DT_HDR_PQ_C1 + DT_HDR_PQ_C2 * p)
+                              / (1.0f + DT_HDR_PQ_C3 * p), DT_HDR_PQ_M2);
+    }
+    g_once_init_leave(&_scope_pq_lut_init, 1);
+  }
+}
+
+static inline float _scope_pq_encode_fast(const float linear)
+{
+  const float l = CLIP(linear * DT_HDR_PQ_WHITE_SCALE);
+  const float idx = sqrtf(sqrtf(l)) * (float)SCOPE_PQ_LUT_SIZE;
+  const int i = (int)idx;
+  if(i >= SCOPE_PQ_LUT_SIZE) return _scope_pq_lut[SCOPE_PQ_LUT_SIZE];
+  const float f = idx - (float)i;
+  return _scope_pq_lut[i] + f * (_scope_pq_lut[i + 1] - _scope_pq_lut[i]);
+}
+
+static gboolean _scope_transform_pq_fast(const float *const restrict input,
+                                         float *const restrict output,
+                                         const int width,
+                                         const int height,
+                                         const dt_iop_order_iccprofile_info_t *const from,
+                                         const dt_iop_order_iccprofile_info_t *const to)
+{
+  if(!from || !to
+     || dt_colorspaces_hdr_transfer(to->type) != DT_HDR_PQ
+     || !dt_is_valid_colormatrix(from->matrix_in[0][0])
+     || !dt_is_valid_colormatrix(from->matrix_out[0][0])
+     || !dt_is_valid_colormatrix(to->matrix_in[0][0])
+     || !dt_is_valid_colormatrix(to->matrix_out[0][0]))
+    return FALSE;
+
+  _scope_pq_lut_ensure();
+
+  const size_t npixels = (size_t)width * height;
+  // linear Rec2020 -> PQ Rec2020 (native macOS/Win32/Wayland HDR display path)
+  // shares identical primaries and linear input, skipping both decode and matrix
+  if(from->type == DT_COLORSPACE_LIN_REC2020 && to->type == DT_COLORSPACE_PQ_REC2020)
+  {
+    DT_OMP_FOR()
+    for(size_t k = 0; k < npixels; k++)
+    {
+      const float *const in = input + 4 * k;
+      float *const out = output + 4 * k;
+      out[0] = _scope_pq_encode_fast(in[0]);
+      out[1] = _scope_pq_encode_fast(in[1]);
+      out[2] = _scope_pq_encode_fast(in[2]);
+      out[3] = in[3];
+    }
+    return TRUE;
+  }
+
+  dt_colormatrix_t product, matrix;
+  dt_colormatrix_mul(product, to->matrix_out, from->matrix_in);
+  transpose_3xSSE(product, matrix);
+  DT_OMP_FOR(shared(matrix))
+  for(size_t k = 0; k < npixels; k++)
+  {
+    dt_aligned_pixel_t rgb, converted;
+    dt_ioppr_decode_rgb(input + 4 * k, rgb, from);
+    dt_apply_transposed_color_matrix(rgb, matrix, converted);
+    float *const out = output + 4 * k;
+    out[0] = _scope_pq_encode_fast(converted[0]);
+    out[1] = _scope_pq_encode_fast(converted[1]);
+    out[2] = _scope_pq_encode_fast(converted[2]);
+    out[3] = rgb[3];
+  }
+  return TRUE;
+}
+
 static void _scope_process
   (struct dt_lib_module_t *self,
    const float *const input,
@@ -101,6 +189,14 @@ static void _scope_process
     dt_pthread_mutex_unlock(&s->lock);
     return;
   }
+
+  // skip all color transform and scope binning while the widget is hidden/collapsed
+  if(!dt_atomic_get_int(&s->mapped))
+  {
+    dt_atomic_set_int(&s->skipped_update, 1);
+    return;
+  }
+  dt_atomic_set_int(&s->skipped_update, 0);
 
   // FIXME: scope goes black when click histogram lib colorpicker on
   // -- is this meant to happen?
@@ -160,9 +256,15 @@ static void _scope_process
 
   // Convert pixelpipe output in display RGB to histogram profile. If
   // in tether view, then the image is already converted by the
-  // caller.
-
-  float *img_display = dt_alloc_align_float((size_t)4 * width * height);
+  // caller. Reuse a persistent buffer to avoid 20+ MB alloc/free per frame.
+  const size_t needed_floats = (size_t)4 * width * height;
+  if(s->work_buf_floats < needed_floats)
+  {
+    dt_free_align(s->work_buf);
+    s->work_buf = dt_alloc_align_float(needed_floats);
+    s->work_buf_floats = s->work_buf ? needed_floats : 0;
+  }
+  float *const img_display = s->work_buf;
   if(!img_display) return;
 
   // FIXME: we might get called with profile_info_to == NULL due to caller errors
@@ -180,7 +282,9 @@ static void _scope_process
 
   const dt_iop_order_iccprofile_info_t *profile_info_out = !profile_info_to ? fallback : profile_info_to;
 
-  dt_ioppr_transform_image_colorspace_rgb(input, img_display, width, height,
+  if(!_scope_transform_pq_fast(input, img_display, width, height,
+                               profile_info_from, profile_info_out))
+    dt_ioppr_transform_image_colorspace_rgb(input, img_display, width, height,
                                             profile_info_from, profile_info_out,
                                             "final histogram");
   dt_pthread_mutex_lock(&s->lock);
@@ -193,7 +297,6 @@ static void _scope_process
                  profile_info_out->type ? profile_info_out : fallback);
 
   dt_pthread_mutex_unlock(&s->lock);
-  dt_free_align(img_display);
 
   dt_show_times_f(&start, "[histogram]", "final %s",
                   dt_scopes_call(s->cur_mode, name));
@@ -308,11 +411,31 @@ void lib_histogram_update_tooltip(const dt_scopes_t *const scopes)
   g_free(tip);
 }
 
+static void _drawable_update_highlight_at(dt_scopes_t *s,
+                                          const double x,
+                                          const double y)
+{
+  GtkAllocation allocation;
+  gtk_widget_get_allocation(s->scope_draw, &allocation);
+  if(allocation.width <= 0 || allocation.height <= 0) return;
+  const double posx = x / (double)(allocation.width);
+  const double posy = y / (double)(allocation.height);
+  if(dt_scopes_func_exists(s->cur_mode, get_highlight))
+    s->highlight = dt_scopes_call(s->cur_mode, get_highlight, posx, posy);
+  else
+    s->highlight = DT_SCOPES_HIGHLIGHT_NONE;
+}
+
 static void _drawable_drag_begin(GtkGestureDrag* gesture,
                                  const gdouble start_x,
                                  const gdouble start_y,
                                  dt_scopes_t *s)
 {
+  // on touchscreens there is no prior hover motion, so resolve the highlight
+  // region directly from the press point
+  if(s->highlight == DT_SCOPES_HIGHLIGHT_NONE)
+    _drawable_update_highlight_at(s, start_x, start_y);
+
   if(s->highlight != DT_SCOPES_HIGHLIGHT_NONE
      && dt_scopes_func_exists(s->cur_mode, get_exposure_delta)
      && dt_gui_claim(gesture))
@@ -364,6 +487,9 @@ static void _drawable_button_press(GtkGestureSingle *gesture,
                                    const double y,
                                    dt_scopes_t *s)
 {
+  if(s->highlight == DT_SCOPES_HIGHLIGHT_NONE)
+    _drawable_update_highlight_at(s, x, y);
+
   if(s->highlight != DT_SCOPES_HIGHLIGHT_NONE
      && n_press == 2
      && dt_gui_claim(gesture))
@@ -560,36 +686,21 @@ static void _eventbox_motion_notify_callback(GtkEventControllerMotion *controlle
                                              dt_scopes_t *s)
 {
   // This is required in order to correctly display the button tooltips
-  //
-  // FIXME: it should be ok to update button tooltips only when the
-  // main widget tooltip has changed, but calling this only at the end
-  // of lib_histogram_update_tooltip() doesn't work
   dt_scopes_call_if_exists(s->cur_mode, update_buttons);
 
-  // overlay pass-through OFF for a button box while the
-  // pointer is over its buttons -> tooltips
-  // pass-through on otherwise -> exposure dragging reaches scope.
-  // For the split option we test the inner button_box_split, not the full-width
-  // outer_box_split, so dragging still works across the rest of the top.
+  // button_box_left stays interactive (pass-through FALSE) so touch taps switch
+  // scope modes without needing prior hover. outer_box_split spans full width,
+  // so only disable pass-through while over its inner button_box_split.
   GtkWidget *eb = dt_gui_get_widget(controller);
-  gtk_overlay_set_overlay_pass_through
-    (GTK_OVERLAY(s->overlay), s->button_box_left,
-     !_pointer_over_widget(eb, s->button_box_left, x, y));
   if(s->outer_box_split)
     gtk_overlay_set_overlay_pass_through
       (GTK_OVERLAY(s->overlay), s->outer_box_split,
        !_pointer_over_widget(eb, s->button_box_split, x, y));
 }
 
-static void _eventbox_enter_notify_callback(GtkEventControllerMotion *controller,
-                                            const double x,
-                                            const double y,
-                                            dt_scopes_t *s)
+static void _scopes_show_controls(dt_scopes_t *s)
 {
-  // FIXME: do need to do this, or should this already be updated?
   lib_histogram_update_tooltip(s);
-  // right after startup, vectorscope can display color harmony box,
-  // so be sure to hide non-current mode buttons
   for(dt_scopes_mode_type_t i = 0; i < DT_SCOPES_MODE_N; i++)
     if(s->cur_mode != &s->modes[i])
       dt_scopes_call(&s->modes[i], mode_leave);
@@ -600,40 +711,33 @@ static void _eventbox_enter_notify_callback(GtkEventControllerMotion *controller
   gtk_widget_show(s->button_box_right);
 }
 
+static void _eventbox_enter_notify_callback(GtkEventControllerMotion *controller,
+                                            const double x,
+                                            const double y,
+                                            dt_scopes_t *s)
+{
+  _scopes_show_controls(s);
+}
+
 static void _eventbox_leave_notify_callback(GtkEventControllerMotion *controller,
                                             dt_scopes_t *s)
 {
-  // when click between buttons on the buttonbox a leave event is
-  // generated -- ignore it (for GTK 4, replace this with the simpler
-  // gtk_event_controller_get_current_event())
-  GdkEvent *event = dt_gui_get_current_event(GTK_EVENT_CONTROLLER(controller));
-  if(event)
-  {
-#if GTK_CHECK_VERSION(4, 0, 0)
-    if(gdk_crossing_event_get_mode(event) == GDK_CROSSING_UNGRAB
-       && gdk_crossing_event_get_detail(event) == GDK_NOTIFY_INFERIOR)
-      return;
-#else
-    if(gdk_event_get_event_type(event) == GDK_LEAVE_NOTIFY)
-    {
-      const GdkEventCrossing *xc = &event->crossing;
-      if(xc->mode == GDK_CROSSING_UNGRAB && xc->detail == GDK_NOTIFY_INFERIOR)
-      {
-        gdk_event_free(event);
-        return;
-      }
-    }
-    gdk_event_free(event);
-#endif
-  }
-  gtk_widget_hide(s->button_box_left);
-  gtk_widget_hide(s->button_box_right);
-  gtk_widget_hide(s->button_box_split);
-  // a fast exit can skip the motion event that would restore pass-through,
-  // make sure dragging is re-enabled when the pointer leaves
-  gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(s->overlay), s->button_box_left, TRUE);
+  // keep mode and option buttons visible so touchscreen users without hover can
+  // always see and tap them; only restore pass-through on the full-width split wrapper
   if(s->outer_box_split)
     gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(s->overlay), s->outer_box_split, TRUE);
+}
+
+static void _scope_mapped_callback(GtkWidget *widget, dt_scopes_t *s)
+{
+  dt_atomic_set_int(&s->mapped, 1);
+  if(dt_atomic_exch_int(&s->skipped_update, 0))
+    dt_scopes_reprocess();
+}
+
+static void _scope_unmapped_callback(GtkWidget *widget, dt_scopes_t *s)
+{
+  dt_atomic_set_int(&s->mapped, 0);
 }
 
 static void _lib_histogram_collapse_callback(dt_action_t *action)
@@ -670,16 +774,14 @@ void view_enter(struct dt_lib_module_t *self,
                 struct dt_view_t *old_view,
                 struct dt_view_t *new_view)
 {
-  const dt_scopes_t *s = self->data;
+  dt_scopes_t *s = self->data;
   if(new_view->view(new_view) == DT_VIEW_DARKROOM)
   {
     DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _lib_histogram_preview_updated_callback);
   }
-  // button box should be hidden when enter view, unless mouse is over
-  // histogram, in which case gtk kindly generates enter events
-  gtk_widget_hide(s->button_box_left);
-  gtk_widget_hide(s->button_box_right);
-  gtk_widget_hide(s->button_box_split);
+  // show scope controls immediately so touchscreen users without hover can tap
+  // mode/option buttons without having to hover first
+  _scopes_show_controls(s);
 
   // FIXME: set histogram data to blank if enter tether with no active image
 }
@@ -813,9 +915,10 @@ void gui_init(dt_lib_module_t *self)
   gtk_overlay_add_overlay(GTK_OVERLAY(s->overlay), s->button_box_right);
   gtk_overlay_add_overlay(GTK_OVERLAY(s->overlay), outer_box_split);
   s->outer_box_split = outer_box_split;
-  // Pass-through by default to allow exposure-dragging reach the scope.
-  // Set to FALSE on hover to allow tooltips, see _eventbox_motion_notify_callback()
-  gtk_overlay_set_overlay_pass_through (GTK_OVERLAY(s->overlay), s->button_box_left, TRUE);
+  // button_box_left only occupies the compact mode-button cluster at top-left;
+  // keep pass-through OFF so touch taps activate mode buttons directly without hover.
+  // outer_box_split spans full width, so keep pass-through ON by default.
+  gtk_overlay_set_overlay_pass_through (GTK_OVERLAY(s->overlay), s->button_box_left, FALSE);
   gtk_overlay_set_overlay_pass_through (GTK_OVERLAY(s->overlay), outer_box_split, TRUE);
 
   // FIXME: the button transitions when they appear on mouseover
@@ -925,6 +1028,11 @@ void gui_init(dt_lib_module_t *self)
   // FIXME: why does cursor motion over buttons trigger multiple draw callbacks?
   g_signal_connect(G_OBJECT(s->scope_draw),
                    "draw", G_CALLBACK(_drawable_draw_callback), s);
+  g_signal_connect(G_OBJECT(s->scope_draw),
+                   "map", G_CALLBACK(_scope_mapped_callback), s);
+  g_signal_connect(G_OBJECT(s->scope_draw),
+                   "unmap", G_CALLBACK(_scope_unmapped_callback), s);
+  dt_atomic_set_int(&s->mapped, 1);
   dt_gui_connect_drag(s->scope_draw, _drawable_drag_begin, _drawable_drag_end,
                       _drawable_drag_update, s);
   dt_gui_connect_click(s->scope_draw, _drawable_button_press, NULL, s);
@@ -962,6 +1070,9 @@ void gui_cleanup(dt_lib_module_t *self)
 
   for(dt_scopes_mode_type_t i = 0; i < DT_SCOPES_MODE_N; i++)
     dt_scopes_call(&s->modes[i], gui_cleanup);
+  dt_free_align(s->work_buf);
+  s->work_buf = NULL;
+  s->work_buf_floats = 0;
   dt_pthread_mutex_destroy(&s->lock);
 
   dt_free_align(self->data);
