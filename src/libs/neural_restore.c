@@ -216,6 +216,7 @@
 #include "dtgtk/button.h"
 #include "dtgtk/paint.h"
 #include "gui/accelerators.h"
+#include "gui/gtk.h"
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_module.h"
 
@@ -3747,6 +3748,27 @@ static void _pick_double_click_cb(GtkGestureSingle *gesture, int n_press,
   _trigger_preview(self);
 }
 
+// create a pango layout sized in cairo pixels so non-latin translations
+// get proper font fallback instead of missing-glyph boxes from cairo's
+// toy text API
+static PangoLayout *_create_text_layout(cairo_t *cr,
+                                        const char *text,
+                                        const double px_size,
+                                        int *out_w,
+                                        int *out_h)
+{
+  PangoLayout *layout = pango_cairo_create_layout(cr);
+  PangoFontDescription *desc = dt_gui_get_font();
+  pango_font_description_set_weight(desc, PANGO_WEIGHT_NORMAL);
+  pango_font_description_set_absolute_size(desc, px_size * PANGO_SCALE);
+  pango_layout_set_font_description(layout, desc);
+  pango_font_description_free(desc);
+  pango_layout_set_text(layout, text, -1);
+  if(out_w || out_h)
+    pango_layout_get_pixel_size(layout, out_w, out_h);
+  return layout;
+}
+
 // upper bound on tooltip pixel dimensions so we never overflow the
 // active monitor on very large preview widgets
 #define DT_NR_TOOLTIP_MAX_PX 1024
@@ -3829,21 +3851,18 @@ static gboolean _zoom_tooltip_draw(GtkWidget *widget, cairo_t *cr,
   {
     char text[32];
     snprintf(text, sizeof(text), _("zoom %.0f%%"), scale * 100.0);
-    cairo_select_font_face(cr, "sans-serif",
-                           CAIRO_FONT_SLANT_NORMAL,
-                           CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, 11.0);
-    cairo_text_extents_t ext;
-    cairo_text_extents(cr, text, &ext);
+    int tw = 0, th = 0;
+    PangoLayout *layout = _create_text_layout(cr, text, 11.0, &tw, &th);
     const double pad = 4.0;
-    const double bw = ext.width + pad * 2;
-    const double bh = ext.height + pad * 2;
+    const double bw = tw + pad * 2;
+    const double bh = th + pad * 2;
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.6);
     cairo_rectangle(cr, w - bw, h - bh, bw, bh);
     cairo_fill(cr);
     cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-    cairo_move_to(cr, w - bw + pad, h - pad);
-    cairo_show_text(cr, text);
+    cairo_move_to(cr, w - bw + pad, h - bh + pad);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
   }
 
   return FALSE;
@@ -3987,21 +4006,18 @@ static gboolean _preview_draw(GtkWidget *widget,
     cairo_stroke(cr);
 
     // label
-    cairo_select_font_face(cr, "sans-serif",
-                           CAIRO_FONT_SLANT_NORMAL,
-                           CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, 11.0);
     const char *text = _("click to select preview area");
-    cairo_text_extents_t ext;
-    cairo_text_extents(cr, text, &ext);
+    int tw = 0, th = 0;
+    PangoLayout *layout = _create_text_layout(cr, text, 11.0, &tw, &th);
     const double pad = 4.0;
-    const double bh = ext.height + pad * 2;
+    const double bh = th + pad * 2;
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.6);
     cairo_rectangle(cr, 0, h - bh, w, bh);
     cairo_fill(cr);
     cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-    cairo_move_to(cr, (w - ext.width) / 2.0, h - pad);
-    cairo_show_text(cr, text);
+    cairo_move_to(cr, (w - tw) / 2.0, h - bh + pad);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
 
     cairo_surface_destroy(thumb_surf);
     return FALSE;
@@ -4009,12 +4025,6 @@ static gboolean _preview_draw(GtkWidget *widget,
 
   if(!d->preview_ready || !d->cairo_before || !d->cairo_after)
   {
-    cairo_set_source_rgb(cr, 0.5, 0.5, 0.5);
-    cairo_select_font_face(cr, "sans-serif",
-                           CAIRO_FONT_SLANT_NORMAL,
-                           CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, 12.0);
-    cairo_text_extents_t ext;
     const char *text = !d->model_available
       ? _("model not available")
       : d->preview_generating
@@ -4026,9 +4036,19 @@ static gboolean _preview_draw(GtkWidget *widget,
       : d->preview_error == DT_NR_PREVIEW_ERR_INIT_FAILED
       ? _("preview initialization failed")
       : _("select an image to preview");
-    cairo_text_extents(cr, text, &ext);
-    cairo_move_to(cr, (w - ext.width) / 2.0, (h + ext.height) / 2.0);
-    cairo_show_text(cr, text);
+    PangoLayout *layout = _create_text_layout(cr, text, 12.0, NULL, NULL);
+    if(w > 16)
+    {
+      pango_layout_set_width(layout, (w - 16) * PANGO_SCALE);
+      pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+      pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+    }
+    int tw = 0, th = 0;
+    pango_layout_get_pixel_size(layout, &tw, &th);
+    cairo_set_source_rgb(cr, 0.5, 0.5, 0.5);
+    cairo_move_to(cr, w > 16 ? 8.0 : (w - tw) / 2.0, (h - th) / 2.0);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
     return FALSE;
   }
 
@@ -4083,57 +4103,55 @@ static gboolean _preview_draw(GtkWidget *widget,
   cairo_surface_destroy(before_surf);
   cairo_surface_destroy(after_surf);
 
-  cairo_select_font_face(cr, "sans-serif",
-                         CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-  cairo_set_font_size(cr, 11.0);
-
   // warning overlay at top
   if(d->warning_text[0])
   {
-    cairo_text_extents_t ext;
-    cairo_text_extents(cr, d->warning_text, &ext);
+    int tw = 0, th = 0;
+    PangoLayout *layout = _create_text_layout(cr, d->warning_text, 11.0, &tw, &th);
     const double pad = 4.0;
-    const double bh = ext.height + pad * 2;
+    const double bh = th + pad * 2;
     cairo_set_source_rgba(cr, 0.8, 0.1, 0.1, 0.85);
     cairo_rectangle(cr, 0, 0, w, bh);
     cairo_fill(cr);
     cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-    cairo_move_to(cr, (w - ext.width) / 2.0, pad + ext.height);
-    cairo_show_text(cr, d->warning_text);
+    cairo_move_to(cr, (w - tw) / 2.0, pad);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
   }
 
   // info overlay at bottom
   if(d->info_text_left[0])
   {
-    cairo_text_extents_t ext_l, ext_r;
-    cairo_text_extents(cr, d->info_text_left, &ext_l);
+    int tw_l = 0, th_l = 0, tw_r = 0, th_r = 0;
+    PangoLayout *layout_l = _create_text_layout(cr, d->info_text_left, 11.0, &tw_l, &th_l);
     const gboolean with_right = (d->info_text_right[0] != '\0');
-    if(with_right)
-      cairo_text_extents(cr, d->info_text_right, &ext_r);
+    PangoLayout *layout_r = with_right
+      ? _create_text_layout(cr, d->info_text_right, 11.0, &tw_r, &th_r)
+      : NULL;
+    const int th = with_right ? MAX(th_l, th_r) : th_l;
     const double pad = 4.0;
-    const double arrow_w = ext_l.height * 1.2;
+    const double arrow_w = th * 0.9;
     const double gap = 6.0;
     const double total_w = with_right
-      ? ext_l.width + gap + arrow_w + gap + ext_r.width
-      : ext_l.width;
-    const double bh = ext_l.height + pad * 2;
+      ? tw_l + gap + arrow_w + gap + tw_r
+      : tw_l;
+    const double bh = th + pad * 2;
     const double by = h - bh;
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.3);
     cairo_rectangle(cr, 0, by, w, bh);
     cairo_fill(cr);
 
     const double tx = (w - total_w) / 2.0;
-    const double ty = by + pad + ext_l.height;
     cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-    cairo_move_to(cr, tx, ty);
-    cairo_show_text(cr, d->info_text_left);
+    cairo_move_to(cr, tx, by + pad + (th - th_l) / 2.0);
+    pango_cairo_show_layout(cr, layout_l);
 
     if(with_right)
     {
       // draw arrow between the size texts
-      const double ah = ext_l.height * 0.5;
-      const double ax = tx + ext_l.width + gap;
-      const double ay = ty - ext_l.height * 0.5;
+      const double ah = th * 0.35;
+      const double ax = tx + tw_l + gap;
+      const double ay = by + pad + th * 0.5;
       cairo_set_line_width(cr, 1.5);
       cairo_move_to(cr, ax, ay);
       cairo_line_to(cr, ax + arrow_w, ay);
@@ -4142,9 +4160,11 @@ static gboolean _preview_draw(GtkWidget *widget,
       cairo_line_to(cr, ax + arrow_w - ah * 0.5, ay + ah * 0.5);
       cairo_stroke(cr);
 
-      cairo_move_to(cr, ax + arrow_w + gap, ty);
-      cairo_show_text(cr, d->info_text_right);
+      cairo_move_to(cr, ax + arrow_w + gap, by + pad + (th - th_r) / 2.0);
+      pango_cairo_show_layout(cr, layout_r);
+      g_object_unref(layout_r);
     }
+    g_object_unref(layout_l);
   }
 
   return FALSE;
